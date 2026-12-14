@@ -1,0 +1,30 @@
+# Environment & Python
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+coverage.xml
+
+# Secrets
+.env
+
+# Raw & large temporary data
+data/raw/*.csv
+data/raw/*.parquet
+data/processed/*.parquet
+data/processed/*.pkl
+
+# OS & Editor
+.DS_Store
+.ipynb_checkpoints/
+
+# Logs & TensorBoard runs
+runs/
+*.log
+artifacts/*.jsonl

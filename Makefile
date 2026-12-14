@@ -1,0 +1,42 @@
+.PHONY: install dev-data data train eval serve test lint format typecheck check all
+
+PYTHON := .venv/bin/python
+UV := uv
+
+install:
+	$(UV) pip install -e ".[dev]"
+
+dev-data:
+	$(PYTHON) -m orderpulse.data.dev_seed
+
+data:
+	$(PYTHON) -m orderpulse.features.pipeline
+
+train:
+	$(PYTHON) -m orderpulse.models.trainer
+
+eval:
+	$(PYTHON) -m orderpulse.evaluation.model_eval
+	$(PYTHON) -m orderpulse.evaluation.rag_eval
+	$(PYTHON) -m orderpulse.evaluation.agent_eval
+
+serve:
+	$(PYTHON) -m uvicorn orderpulse.api.main:app --host 0.0.0.0 --port 8000
+
+test:
+	$(PYTHON) -m pytest -q --cov=orderpulse
+
+lint:
+	.venv/bin/ruff check orderpulse tests
+	.venv/bin/ruff format --check orderpulse tests
+
+format:
+	.venv/bin/ruff check --fix orderpulse tests
+	.venv/bin/ruff format orderpulse tests
+
+typecheck:
+	.venv/bin/mypy --strict orderpulse/
+
+check: lint typecheck test
+
+all: data train eval serve
