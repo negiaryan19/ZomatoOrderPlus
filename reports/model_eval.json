@@ -1,0 +1,26 @@
+{
+  "metrics": {
+    "mae": 2.688,
+    "rmse": 5.1167,
+    "pr_auc": 0.9571,
+    "f1": 0.8503,
+    "ece_raw": 0.0344,
+    "ece_calibrated": 0.0357,
+    "stormy_festival_mae": 2.688,
+    "best_baseline_mae": 3.461,
+    "mae_improvement_vs_baseline_pct": 22.34,
+    "tau_star": 0.22,
+    "test_savings_per_1k_inr": 27991.06,
+    "test_baseline_cost_1k_inr": 49010.51
+  },
+  "festival_mae": 2.688,
+  "psi": {
+    "distance_km": 0.0007,
+    "kitchen_load_30m": 0.0,
+    "zone_density_60m": 0.0002,
+    "order_value_inr": 0.0039
+  },
+  "savings_per_1k": 27991.06,
+  "savings_low_1k": 13797.24,
+  "savings_high_1k": 42184.89
+}
