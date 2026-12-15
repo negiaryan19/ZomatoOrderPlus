@@ -1,0 +1,35 @@
+name: OrderPulse CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Create venv and install dependencies
+        run: |
+          uv venv --python 3.12
+          uv pip install --python .venv/bin/python -e ".[dev,ui]"
+
+      - name: Lint and format check (ruff)
+        run: |
+          .venv/bin/ruff check orderpulse tests dashboard
+          .venv/bin/ruff format --check orderpulse tests dashboard
+
+      - name: Strict static type check (mypy)
+        run: .venv/bin/mypy --strict orderpulse/
+
+      - name: Run test suite with coverage gate (>= 80%)
+        run: .venv/bin/python -m pytest -q --cov=orderpulse

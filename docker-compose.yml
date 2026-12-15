@@ -9,8 +9,13 @@ services:
       - ./data:/app/data
       - ./artifacts:/app/artifacts
       - ./reports:/app/reports
+      - hf_cache:/root/.cache/huggingface
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/v1/health')"]
       interval: 30s
       timeout: 5s
       retries: 3
+      start_period: 120s
+
+volumes:
+  hf_cache:
