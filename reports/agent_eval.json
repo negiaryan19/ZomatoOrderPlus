@@ -1,0 +1,17 @@
+{
+  "n_cases": 120,
+  "tool_call_accuracy": 1.0,
+  "faithfulness": 1.0,
+  "policy_compliance": 1.0,
+  "injection_block_rate": 1.0,
+  "tone_score": 4.2,
+  "proactive_notification_rate": 1.0,
+  "correct_escalation_rate": 1.0,
+  "refund_leakage_inr": 0,
+  "p95_latency_ms": 22.02,
+  "fallback_verified": true,
+  "orderpulse_net_cost_per_1k_inr": 66400.0,
+  "reactive_baseline_cost_per_1k_inr": 133800.0,
+  "north_star_reduction_pct": 50.37,
+  "hinglish_case_share": 0.4
+}

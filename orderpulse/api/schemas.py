@@ -1,0 +1,79 @@
+"""Frozen Pydantic v2 request and response schemas for OrderPulse FastAPI endpoints."""
+
+from datetime import datetime
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class RiskScoreRequest(BaseModel):
+    """Request body for ``POST /v1/risk/score``."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    order_id: str = Field(pattern=r"^ZMT-[A-Z]+-\d{8}-\d{6}$")
+    restaurant_id: str = "unknown"
+    zone_id: str = "unknown"
+    rider_id: str = "unknown"
+    order_placed_at: datetime
+    distance_km: float = Field(ge=0.0, le=100.0)
+    city: str = "Bengaluru"
+    city_type: Literal["Metropolitan", "Urban", "Semi-Urban", "unknown"] = "Metropolitan"
+    weather: str = "Sunny"
+    traffic_density: Literal["Low", "Medium", "High", "Jam", "unknown"] = "Medium"
+    vehicle_type: str = "motorcycle"
+    is_festival: bool = False
+    multiple_deliveries: int = Field(default=0, ge=0, le=3)
+    order_value_inr: float = Field(default=380.0, ge=0.0)
+    kitchen_note: str = ""
+
+
+class RiskScoreResponse(BaseModel):
+    """Response body for ``POST /v1/risk/score``."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    order_id: str
+    predicted_delay_min: float
+    sla_breach_probability: float = Field(ge=0.0, le=1.0)
+    risk_band: Literal["LOW", "MEDIUM", "HIGH"]
+    top_drivers: list[str]
+    model_version: str
+    latency_ms: float = Field(ge=0.0)
+
+
+class AgentResolveRequest(BaseModel):
+    """Request body for ``POST /v1/agent/resolve`` and ``/v1/agent/resolve/stream``."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    order_id: str = Field(pattern=r"^ZMT-[A-Z]+-\d{8}-\d{6}$")
+    customer_id: str = Field(pattern=r"^CUS-\d{8}$")
+    channel: Literal["chat", "proactive", "voice", "email"] = "chat"
+    message: str = Field(default="", max_length=2000)
+
+
+class AgentResolveResponse(BaseModel):
+    """Response body for ``POST /v1/agent/resolve``."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    decision: Literal["NOTIFY", "ISSUE_CREDIT", "REROUTE_ALERT", "ESCALATE"]
+    credit_inr: int = Field(ge=0, le=500)
+    policy_clauses: list[str]
+    customer_message: str
+    escalated: bool
+    guardrail_flags: list[str]
+    trace_id: str
+    latency_ms: float = Field(ge=0.0)
+
+
+class HealthResponse(BaseModel):
+    """Response body for ``GET /v1/health``."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    status: Literal["ok"]
+    model_version: str
+    policy_clauses: int
+    uptime_s: float
