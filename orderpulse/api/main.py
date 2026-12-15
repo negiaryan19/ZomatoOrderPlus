@@ -158,6 +158,9 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
             top_drivers=pred.top_drivers,
             model_version=pred.model_version,
             latency_ms=round(elapsed_s * 1000.0, 2),
+            delay_interval_low=pred.delay_interval_low,
+            delay_interval_high=pred.delay_interval_high,
+            delay_interval_coverage=pred.delay_interval_coverage,
         )
 
     @application.post(

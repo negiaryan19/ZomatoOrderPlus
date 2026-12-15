@@ -28,9 +28,11 @@ from orderpulse.features.pipeline import CATEGORICAL_FEATURE_COLS, FeaturePipeli
 from orderpulse.models.calibration import (
     TemperatureScaler,
     calibrate_logits,
+    conformal_interval_coverage,
     cost_optimal_threshold,
     ece,
     evaluate_cost_at_threshold,
+    fit_conformal_quantile,
 )
 from orderpulse.models.dataset import (
     OrderBatch,
@@ -608,11 +610,14 @@ def run_training_pipeline(settings: Settings | None = None) -> dict[str, object]
     trainer = Trainer(final_model, final_cfg, log_dir=tb_dir)
     trainer.fit(train_loader, val_loader)
 
-    _, val_logits, _, val_y_cls = predict_dataset(final_model, val_loader)
+    val_reg, val_logits, val_y_reg, val_y_cls = predict_dataset(final_model, val_loader)
     te_reg, te_logits, te_y_reg, te_y_cls = predict_dataset(final_model, test_loader)
     final_eval = _evaluate_predictions(
         val_logits, val_y_cls, te_reg, te_logits, te_y_reg, te_y_cls, stormy_fest_mask
     )
+
+    conformal_q90 = fit_conformal_quantile(val_reg, val_y_reg, alpha=0.10)
+    conformal_test_cov = conformal_interval_coverage(te_reg, te_y_reg, conformal_q90)
 
     val_cal_probs = calibrate_logits(val_logits, final_eval.temperature)
     cost_analysis = cost_optimal_threshold(val_cal_probs, val_y_cls)
@@ -635,12 +640,16 @@ def run_training_pipeline(settings: Settings | None = None) -> dict[str, object]
         "tau_star": round(cost_analysis.optimal_threshold, 2),
         "test_savings_per_1k_inr": round(test_savings_1k, 2),
         "test_baseline_cost_1k_inr": round(test_baseline_cost_1k, 2),
+        "conformal_q90_min": round(conformal_q90, 4),
+        "conformal_test_coverage_90": round(conformal_test_cov, 4),
     }
     calibration_payload = {
         "temperature": round(final_eval.temperature, 6),
         "ece_before": round(final_eval.ece_raw, 6),
         "ece_after": round(final_eval.ece_calibrated, 6),
         "tau_star": round(cost_analysis.optimal_threshold, 4),
+        "conformal_q90": round(conformal_q90, 4),
+        "conformal_coverage": 0.90,
     }
 
     registry = ModelRegistry(models_dir)

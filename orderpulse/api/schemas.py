@@ -40,6 +40,9 @@ class RiskScoreResponse(BaseModel):
     top_drivers: list[str]
     model_version: str
     latency_ms: float = Field(ge=0.0)
+    delay_interval_low: float | None = None
+    delay_interval_high: float | None = None
+    delay_interval_coverage: float | None = Field(default=None, gt=0.0, le=1.0)
 
 
 class AgentResolveRequest(BaseModel):

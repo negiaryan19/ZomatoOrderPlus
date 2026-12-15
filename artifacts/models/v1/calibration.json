@@ -2,5 +2,7 @@
   "temperature": 1.278752,
   "ece_before": 0.034374,
   "ece_after": 0.035681,
-  "tau_star": 0.22
+  "tau_star": 0.22,
+  "conformal_q90": 4.4729,
+  "conformal_coverage": 0.9
 }

@@ -41,6 +41,8 @@ class LoadedModelBundle:
     temperature: float
     optimal_threshold: float
     metrics: dict[str, object]
+    conformal_q90: float | None = None
+    conformal_coverage: float = 0.90
 
 
 class ModelRegistry:
@@ -176,6 +178,7 @@ class ModelRegistry:
         model.load_state_dict(state_dict)
         model.eval()
 
+        q90_raw = calibration.get("conformal_q90")
         return LoadedModelBundle(
             version=ver,
             model=model,
@@ -184,6 +187,8 @@ class ModelRegistry:
             temperature=float(calibration.get("temperature", 1.0)),
             optimal_threshold=float(calibration.get("tau_star", 0.5)),
             metrics=metrics,
+            conformal_q90=None if q90_raw is None else float(q90_raw),
+            conformal_coverage=float(calibration.get("conformal_coverage", 0.90)),
         )
 
 
@@ -218,16 +223,27 @@ class OrderPulsePredictor:
             np.asarray(scaler.scale_, dtype=np.float32),
             np.float32(1.0),
         )
-        # Precompute static first-layer L1 norm per dense feature for fast inference-mode attribution
-        first_linear = cast(torch.nn.Linear, bundle.model.trunk[0])
-        cat_dim = sum(
-            cast(torch.nn.Embedding, bundle.model.embeddings[c]).embedding_dim
-            if bundle.arch.use_entity_embeddings
-            else cast(torch.nn.Linear, bundle.model.onehot_projs[c]).out_features
-            for c in bundle.model.cat_cols
-        )
-        dense_slice = first_linear.weight.detach()[:, cat_dim : cat_dim + len(DENSE_FEATURE_COLS)]
-        self._dense_weight_norm = dense_slice.abs().sum(dim=0).numpy().astype(np.float32)
+
+    def _integrated_gradients_dense(
+        self,
+        cat_tensors: dict[str, torch.Tensor],
+        dense_np: NDArray[np.float32],
+        text_np: NDArray[np.float32],
+        steps: int = 8,
+    ) -> NDArray[np.float32]:
+        """Compute signed 8-step Integrated Gradients wrt standardized dense features."""
+        alphas = torch.linspace(1.0 / steps, 1.0, steps, dtype=torch.float32).unsqueeze(1)
+        base_dense = torch.from_numpy(dense_np)
+        interp_dense = (alphas * base_dense).detach().requires_grad_(True)
+        cat_batch = {col: t.expand(steps) for col, t in cat_tensors.items()}
+        text_batch = torch.from_numpy(text_np).expand(steps, -1)
+
+        with torch.enable_grad():
+            delay_preds, _ = self.bundle.model(cat_batch, interp_dense, text_batch)
+            grads = torch.autograd.grad(delay_preds.sum(), interp_dense)[0]
+        avg_grads = grads.mean(dim=0)
+        ig_signed = (base_dense.squeeze(0) * avg_grads).detach().numpy().astype(np.float32)
+        return ig_signed
 
     def _encode_note_fast(self, note: str) -> NDArray[np.float32]:
         """Return L2-normalised 384-d note embedding from cache or fast encoder."""
@@ -354,21 +370,32 @@ class OrderPulsePredictor:
             raw_logit = float(breach_logit.item())
             pred_delay = float(delay_pred.item())
 
-        attr_scores = np.abs(dense_np[0]) * self._dense_weight_norm
-        top_idx = np.argsort(attr_scores)[::-1][:4]
+        ig_signed = self._integrated_gradients_dense(cat_tensors, dense_np, text_np, steps=8)
+        top_idx = np.argsort(np.abs(ig_signed))[::-1][:4]
         drivers = [
             f"weather={order.weather}",
             f"traffic={order.traffic_density}",
         ]
         for idx in top_idx:
-            col_name = DENSE_FEATURE_COLS[int(idx)]
+            i = int(idx)
+            col_name = DENSE_FEATURE_COLS[i]
             if col_name not in {"traffic_ord", "is_stormy_or_fog"}:
-                drivers.append(f"{col_name}={float(dense_raw[int(idx)]):.2f}")
+                drivers.append(
+                    f"{col_name}={float(dense_raw[i]):.2f} ({float(ig_signed[i]):+.2f}m)"
+                )
             if len(drivers) >= 3:
                 break
 
         prob = float(calibrate_logits(np.array([raw_logit]), self.bundle.temperature)[0])
         risk_band: str = "HIGH" if prob >= 0.60 else ("MEDIUM" if prob >= 0.30 else "LOW")
+        interval_low: float | None = None
+        interval_high: float | None = None
+        interval_cov: float | None = None
+        if self.bundle.conformal_q90 is not None:
+            q_hat = float(self.bundle.conformal_q90)
+            interval_low = round(pred_delay - q_hat, 2)
+            interval_high = round(pred_delay + q_hat, 2)
+            interval_cov = round(float(self.bundle.conformal_coverage), 2)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
         return RiskPrediction(
@@ -379,6 +406,9 @@ class OrderPulsePredictor:
             top_drivers=drivers[:3],
             model_version=f"orderpulse-net-{self.bundle.version}",
             latency_ms=round(elapsed_ms, 2),
+            delay_interval_low=interval_low,
+            delay_interval_high=interval_high,
+            delay_interval_coverage=interval_cov,
         )
 
     async def predict(self, order: OrderFeatures) -> RiskPrediction:

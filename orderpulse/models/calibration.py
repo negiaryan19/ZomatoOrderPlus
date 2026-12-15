@@ -235,3 +235,35 @@ def cost_optimal_threshold(
         savings_high_c_reactive=_savings_for(c_reactive * 1.3),
         curve=curve,
     )
+
+
+def fit_conformal_quantile(
+    val_preds: NDArray[np.floating],
+    val_targets: NDArray[np.floating],
+    alpha: float = 0.10,
+) -> float:
+    """Compute finite-sample split conformal residual quantile ``q_hat`` for ``(1 - alpha)`` coverage."""
+    if not (0.0 < alpha < 1.0):
+        raise ValueError("alpha must lie strictly in (0, 1)")
+    preds = np.asarray(val_preds, dtype=np.float64)
+    targets = np.asarray(val_targets, dtype=np.float64)
+    n = len(preds)
+    if n == 0 or n != len(targets):
+        raise ValueError("Validation predictions and targets must be non-empty and equal length")
+    residuals = np.abs(targets - preds)
+    level = min(1.0, float(np.ceil((n + 1) * (1.0 - alpha)) / n))
+    return float(np.quantile(residuals, level, method="higher"))
+
+
+def conformal_interval_coverage(
+    preds: NDArray[np.floating],
+    targets: NDArray[np.floating],
+    q_hat: float,
+) -> float:
+    """Compute empirical fraction of ``targets`` falling inside ``[preds - q_hat, preds + q_hat]``."""
+    p = np.asarray(preds, dtype=np.float64)
+    y = np.asarray(targets, dtype=np.float64)
+    if len(p) == 0 or len(p) != len(y):
+        return 0.0
+    covered = np.abs(y - p) <= max(float(q_hat), 0.0)
+    return float(np.mean(covered))

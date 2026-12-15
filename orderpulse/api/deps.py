@@ -2,7 +2,9 @@
 
 import time
 from dataclasses import dataclass
+from urllib.parse import urlparse
 
+import httpx
 import numpy as np
 import pandas as pd
 from fastapi import Request
@@ -36,6 +38,53 @@ class AppContainer:
     store: OrderStore
     llm_client: LLMClient
     agent: ResolutionAgentGraph
+
+
+def _probe_ollama_model(base_url: str, configured_model: str) -> str | None:
+    """Check local Ollama ``/api/tags`` once and return ``configured_model`` if pulled."""
+    parsed = urlparse(base_url)
+    if not parsed.scheme or not parsed.netloc:
+        return None
+    tags_url = f"{parsed.scheme}://{parsed.netloc}/api/tags"
+    try:
+        resp = httpx.get(tags_url, timeout=0.5)
+        resp.raise_for_status()
+        models = resp.json().get("models", [])
+    except Exception:
+        return None
+    available = {str(m.get("name", "")) for m in models if isinstance(m, dict)}
+    if configured_model in available:
+        return configured_model
+    if f"{configured_model}:latest" in available:
+        return f"{configured_model}:latest"
+    return None
+
+
+def _select_llm_client(
+    cfg: Settings,
+    llm_client_override: LLMClient | None = None,
+) -> LLMClient:
+    """Select override, keyed OpenAI-compatible, pulled local Ollama, or deterministic fallback."""
+    if llm_client_override is not None:
+        return llm_client_override
+    if cfg.llm_api_key and cfg.llm_api_key != "your-api-key-here":
+        return OpenAICompatibleLLMClient(
+            base_url=cfg.llm_base_url,
+            model_name=cfg.model_name,
+            api_key=cfg.llm_api_key,
+            timeout_seconds=cfg.agent_timeout_seconds,
+        )
+    if cfg.llm_provider.strip().lower() == "ollama":
+        found_model = _probe_ollama_model(cfg.llm_base_url, cfg.model_name)
+        if found_model is not None:
+            _logger.info("ollama_live_model_selected", model=found_model)
+            return OpenAICompatibleLLMClient(
+                base_url=cfg.llm_base_url,
+                model_name=found_model,
+                api_key="ollama",
+                timeout_seconds=cfg.agent_timeout_seconds,
+            )
+    return DeterministicOfflineLLMClient()
 
 
 def _build_note_cache(processed_dir: object) -> dict[str, np.ndarray]:
@@ -102,17 +151,7 @@ def create_app_container(
         )
     )
 
-    if llm_client_override is not None:
-        llm_client: LLMClient = llm_client_override
-    elif cfg.llm_api_key and cfg.llm_api_key != "your-api-key-here":
-        llm_client = OpenAICompatibleLLMClient(
-            base_url=cfg.llm_base_url,
-            model_name=cfg.model_name,
-            api_key=cfg.llm_api_key,
-            timeout_seconds=cfg.agent_timeout_seconds,
-        )
-    else:
-        llm_client = DeterministicOfflineLLMClient()
+    llm_client = _select_llm_client(cfg, llm_client_override=llm_client_override)
 
     toolkit = AgentToolkit(predictor=predictor, retriever=retriever, store=store)
     injection_guard = InjectionGuard(embedder=embedder)

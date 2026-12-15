@@ -63,6 +63,9 @@ class RiskPrediction(BaseModel):
         top_drivers: Top contributing features or signals behind the score.
         model_version: Registry version identifier used for inference.
         latency_ms: Inference latency in milliseconds.
+        delay_interval_low: Lower bound of split conformal delay prediction interval (min).
+        delay_interval_high: Upper bound of split conformal delay prediction interval (min).
+        delay_interval_coverage: Nominal coverage level of conformal interval (e.g., ``0.90``).
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -74,6 +77,9 @@ class RiskPrediction(BaseModel):
     top_drivers: list[str]
     model_version: str
     latency_ms: float = Field(ge=0.0)
+    delay_interval_low: float | None = None
+    delay_interval_high: float | None = None
+    delay_interval_coverage: float | None = Field(default=None, gt=0.0, le=1.0)
 
 
 class PolicyChunk(BaseModel):
