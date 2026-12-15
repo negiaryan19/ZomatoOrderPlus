@@ -30,9 +30,12 @@ class PolicyEmbedder:
         self,
         model_name: str = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
     ) -> None:
-        """Load SentenceTransformer model once on CPU."""
+        """Load SentenceTransformer model once on CPU (preferring local cache first)."""
         self.model_name = model_name
-        self._model = SentenceTransformer(model_name, device="cpu")
+        try:
+            self._model = SentenceTransformer(model_name, device="cpu", local_files_only=True)
+        except Exception:
+            self._model = SentenceTransformer(model_name, device="cpu")
 
     def encode(self, texts: list[str]) -> NDArray[np.float32]:
         """Encode texts into L2-normalised ``(len(texts), 384)`` float32 vectors.
