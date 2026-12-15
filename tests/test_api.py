@@ -71,6 +71,8 @@ def _make_test_container(
         temperature=1.1,
         optimal_threshold=0.5,
         metrics={"mae": 3.0},
+        conformal_q90=3.5,
+        conformal_coverage=0.90,
     )
     predictor = OrderPulsePredictor(bundle=bundle)
     policies_dir = Path(__file__).resolve().parent.parent / "data" / "policies"
@@ -143,6 +145,9 @@ async def test_fastapi_endpoints_and_streaming(sample_raw_csv: Path, tmp_path: P
             assert r_resp.status_code == 200
             r_data = r_resp.json()
             assert r_data["risk_band"] in {"LOW", "MEDIUM", "HIGH"}
+            assert r_data["delay_interval_low"] is not None
+            assert r_data["delay_interval_high"] > r_data["delay_interval_low"]
+            assert r_data["delay_interval_coverage"] == pytest.approx(0.90)
 
             a_resp = await client.post(
                 "/v1/agent/resolve",

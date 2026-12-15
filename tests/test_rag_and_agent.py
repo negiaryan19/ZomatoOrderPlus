@@ -28,7 +28,12 @@ from orderpulse.core.schemas import (
 )
 from orderpulse.rag.chunker import parse_policy_corpus
 from orderpulse.rag.embedder import l2_normalize
-from orderpulse.rag.retriever import HybridRetriever
+from orderpulse.rag.retriever import (
+    CrossEncoderReranker,
+    HybridDomainReranker,
+    HybridRetriever,
+    expand_hinglish_query,
+)
 
 _POLICIES_DIR = Path(__file__).resolve().parent.parent / "data" / "policies"
 
@@ -591,3 +596,44 @@ async def test_agent_audit_failure_still_returns_committed_credit_and_idempotent
     )
     assert replayed["action_result"]["ledger_id"] == first["action_result"]["ledger_id"]
     assert len(store.credit_ledger) == 1
+
+
+def test_hinglish_expansion_and_stage2_rerankers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify Hinglish query expansion, HybridDomainReranker boost, and CrossEncoderReranker."""
+    import sentence_transformers
+
+    expanded = expand_hinglish_query("bhai khana thanda aaya barish mein 50 min ho gaye")
+    assert "cold" in expanded and "rain" in expanded and "delay" in expanded
+
+    generic = PolicyChunk(
+        clause_id="CX-OTH-1",
+        section="Greeting Protocol",
+        text="Respond politely to all delivery inquiries.",
+        score=0.80,
+    )
+    targeted = PolicyChunk(
+        clause_id="CX-COLD-1",
+        section="Cold Food SLA Breach Compensation",
+        text="Cold food or late delivery eligible for credit up to Rs 150.",
+        max_credit_inr=150.0,
+        score=0.55,
+    )
+    reranked = HybridDomainReranker().rerank("khana thanda late", [generic, targeted], top_k=2)
+    assert reranked[0].clause_id == "CX-COLD-1"
+
+    class _DummyCrossEncoder:
+        def __init__(self, model_name: str, device: str = "cpu", **kwargs: object) -> None:
+            _ = (model_name, device)
+            if kwargs.get("local_files_only"):
+                raise OSError("not cached")
+
+        def predict(
+            self, pairs: list[tuple[str, str]], show_progress_bar: bool = False
+        ) -> list[float]:
+            _ = show_progress_bar
+            return [0.95 if "cold food" in p[1].lower() else 0.1 for p in pairs]
+
+    monkeypatch.setattr(sentence_transformers, "CrossEncoder", _DummyCrossEncoder)
+    ce_reranked = CrossEncoderReranker().rerank("khana thanda", [generic, targeted], top_k=2)
+    assert ce_reranked[0].clause_id == "CX-COLD-1"
+    assert ce_reranked[0].score == pytest.approx(0.95)

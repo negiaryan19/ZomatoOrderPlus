@@ -11,9 +11,13 @@
     "mae_improvement_vs_baseline_pct": 22.34,
     "tau_star": 0.22,
     "test_savings_per_1k_inr": 27991.06,
-    "test_baseline_cost_1k_inr": 49010.51
+    "test_baseline_cost_1k_inr": 49010.51,
+    "conformal_q90_min": 4.4729,
+    "conformal_test_coverage_90": 0.8913
   },
   "festival_mae": 2.688,
+  "conformal_q90": 4.4729,
+  "conformal_test_coverage": 0.8913,
   "psi": {
     "distance_km": 0.0007,
     "kitchen_load_30m": 0.0,

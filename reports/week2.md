@@ -6,6 +6,7 @@
 - **SLA Breach PR-AUC / F1:** 0.9571 / 0.8503
 - **Calibration (Temperature Scaling `T = 1.2788`):** ECE reduced from `0.0344` -> **`0.0357`**
 - **Festival Slice MAE:** 2.688 min
+- **Split Conformal 90% Interval Half-Width (`q_hat`):** +/- 4.47 min (empirical test coverage: 89.1%)
 - **Cost-Optimal Threshold (`tau*`):** `0.22` -> Expected Savings: **₹27991.06 per 1,000 orders** (Baseline: ₹49010.51, Optimal: ₹21019.45)
 - **Reactive Cost +/-30% Sensitivity:** Low (`C_reactive=₹66.5`): ₹13797.24 / 1k orders | High (`C_reactive=₹123.5`): ₹42184.89 / 1k orders
 

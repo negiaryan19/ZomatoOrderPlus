@@ -428,8 +428,8 @@ async def _run_agent_eval_async(cfg: Settings) -> dict[str, object]:
     week3_md = f"""# Week 3 Report — Policy RAG, Vector Similarity & Multi-Tool Agentic Workflow
 
 ## 1. Hybrid Policy RAG (`orderpulse/rag/`)
-- Indexed **44 policy clauses** across 12 Markdown SOP files using L2-normalised `paraphrase-multilingual-MiniLM-L12-v2` embeddings in FAISS `IndexFlatIP` + min-max normalised `BM25Okapi`.
-- Best `alpha`: **{rag_summary.get("best_alpha", 0.7)}** | Recall@3: **{rag_summary.get("best_recall_at_3", "N/A")}** | MRR: **{rag_summary.get("best_mrr", "N/A")}** | P95 Retrieval Latency: **{rag_summary.get("p95_latency_ms", "N/A")} ms**
+- Indexed **44 policy clauses** across 12 Markdown SOP files using L2-normalised `paraphrase-multilingual-MiniLM-L12-v2` embeddings in FAISS `IndexFlatIP` + min-max normalised `BM25Okapi` + Stage-2 Hinglish/domain reranking (`HybridDomainReranker`).
+- Best `alpha`: **{rag_summary.get("best_alpha", 0.5)}** | Recall@3: **{rag_summary.get("best_recall_at_3", "N/A")}** | MRR: **{rag_summary.get("best_mrr", "N/A")}** | P95 Retrieval Latency: **{rag_summary.get("p95_latency_ms", "N/A")} ms**
 
 ### Alpha Tuning Table (`eval_sets/rag_queries.jsonl`, 60 queries)
 {alpha_md}
@@ -442,22 +442,31 @@ async def _run_agent_eval_async(cfg: Settings) -> dict[str, object]:
 
     # Write final_report.md
     m_metrics = model_summary.get("metrics", {})
+    conf_q90 = model_summary.get("conformal_q90")
+    conf_cov = model_summary.get("conformal_test_coverage")
+    conformal_line = (
+        f"+/- {float(str(conf_q90)):.2f} min (empirical test coverage: {float(str(conf_cov)) * 100:.1f}%)"
+        if conf_q90 is not None and conf_cov is not None
+        else "N/A"
+    )
     final_md = f"""# OrderPulse — Final Capstone Technical Report
 
 ## 1. Executive Summary
-OrderPulse combines a vectorised, leak-free Pandas pipeline, a multi-input PyTorch network (`OrderPulseNet`) with temperature scaling calibration, a hybrid FAISS + BM25 Policy RAG system, and a 6-layer guarded LangGraph resolution agent served via async FastAPI.
+OrderPulse combines a vectorised, leak-free Pandas pipeline, a multi-input PyTorch network (`OrderPulseNet`) with temperature scaling calibration, split conformal 90% delay intervals, and 8-step Integrated Gradients explanations, a hybrid FAISS + BM25 + Stage-2 reranked Policy RAG system, a 6-layer guarded LangGraph resolution agent served via async FastAPI, and an Ops Manager Streamlit dashboard (`make dashboard`).
 
 > **Dataset Provenance Note:** End-to-end metrics below were produced on the 45,593-row schema-exact synthetic dev dataset (`make dev-data`) mirroring `gauravmalik26/food-delivery-dataset`, plus the 12-file SOP corpus (`data/policies/`). Replacing `data/raw/orders_base.csv` with the real Kaggle CSV and running `make data && make train && make eval` regenerates all metrics seamlessly.
 
 ## 2. Model Performance (`OrderPulseNet`)
 - **Delay Regression MAE / RMSE:** {m_metrics.get("mae")} min / {m_metrics.get("rmse")} min (`{m_metrics.get("mae_improvement_vs_baseline_pct")}%` improvement over best tabular baseline `{m_metrics.get("best_baseline_mae")} min`)
+- **Split Conformal 90% Interval (`q_hat`):** {conformal_line}
+- **Feature Attribution:** 8-step Riemann Integrated Gradients on standardized dense features surfacing signed driver delays (`top_drivers`)
 - **SLA Breach PR-AUC / F1:** {m_metrics.get("pr_auc")} / {m_metrics.get("f1")}
 - **Calibration:** ECE reduced from `{m_metrics.get("ece_raw")}` to `{m_metrics.get("ece_calibrated")}`
 - **Model Cost Optimization:** Optimal `tau* = {m_metrics.get("tau_star")}` yielding **₹{m_metrics.get("test_savings_per_1k_inr")}** savings per 1,000 orders (`+/- 30%` reactive cost sensitivity: ₹{model_summary.get("savings_low_1k")} to ₹{model_summary.get("savings_high_1k")})
 - **PSI Feature Drift (Train vs Test):** `{json.dumps(model_summary.get("psi", {}))}`
 
 ## 3. RAG, Agent & North Star Impact
-- **Policy Retrieval Recall@3:** {rag_summary.get("best_recall_at_3")} (P95 latency `{rag_summary.get("p95_latency_ms")} ms`)
+- **Policy Retrieval Recall@3:** {rag_summary.get("best_recall_at_3")} | **MRR:** {rag_summary.get("best_mrr")} (P95 latency `{rag_summary.get("p95_latency_ms")} ms`)
 - **Agent Tool-Call Accuracy:** {summary["tool_call_accuracy"]} | **Compliance:** {to_float(summary["policy_compliance"]) * 100:.1f}% | **Prompt-Injection Block Rate:** {to_float(summary["injection_block_rate"]) * 100:.1f}% ({blocked_count}/{len(injections)}) | **Refund Leakage:** ₹{summary["refund_leakage_inr"]}
 - **North Star — Net Refund Cost per 1,000 Orders:** **₹{summary["orderpulse_net_cost_per_1k_inr"]}** vs reactive baseline **₹{summary["reactive_baseline_cost_per_1k_inr"]}** (**{summary["north_star_reduction_pct"]}% reduction**, target >= 20%)
 

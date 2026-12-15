@@ -19,6 +19,7 @@ from orderpulse.core.logging import configure_logging, get_logger
 from orderpulse.features.pipeline import FeaturePipeline
 from orderpulse.models.calibration import (
     calibrate_logits,
+    conformal_interval_coverage,
     cost_optimal_threshold,
     evaluate_cost_at_threshold,
 )
@@ -226,6 +227,11 @@ def run_model_evaluation(settings: Settings | None = None) -> dict[str, object]:
     festival_mae = (
         float(np.mean(np.abs(te_y_reg[fest_mask] - te_reg[fest_mask]))) if fest_mask.any() else 0.0
     )
+    conformal_cov = (
+        conformal_interval_coverage(te_reg, te_y_reg, bundle.conformal_q90)
+        if bundle.conformal_q90 is not None
+        else None
+    )
 
     exp_csv = reports_dir / "week2_experiments.csv"
     exp_md = pd.read_csv(exp_csv).to_markdown(index=False) if exp_csv.exists() else ""
@@ -238,6 +244,7 @@ def run_model_evaluation(settings: Settings | None = None) -> dict[str, object]:
 - **SLA Breach PR-AUC / F1:** {bundle.metrics.get("pr_auc")} / {bundle.metrics.get("f1")}
 - **Calibration (Temperature Scaling `T = {bundle.temperature:.4f}`):** ECE reduced from `{bundle.metrics.get("ece_raw")}` -> **`{bundle.metrics.get("ece_calibrated")}`**
 - **Festival Slice MAE:** {festival_mae:.3f} min
+- **Split Conformal 90% Interval Half-Width (`q_hat`):** {f"+/- {bundle.conformal_q90:.2f} min (empirical test coverage: {conformal_cov * 100:.1f}%)" if bundle.conformal_q90 is not None and conformal_cov is not None else "N/A"}
 - **Cost-Optimal Threshold (`tau*`):** `{bundle.optimal_threshold}` -> Expected Savings: **₹{test_savings_1k:.2f} per 1,000 orders** (Baseline: ₹{test_base_1k:.2f}, Optimal: ₹{test_cost_1k:.2f})
 - **Reactive Cost +/-30% Sensitivity:** Low (`C_reactive=₹66.5`): ₹{savings_low_1k:.2f} / 1k orders | High (`C_reactive=₹123.5`): ₹{savings_high_1k:.2f} / 1k orders
 
@@ -256,6 +263,8 @@ def run_model_evaluation(settings: Settings | None = None) -> dict[str, object]:
     summary: dict[str, object] = {
         "metrics": bundle.metrics,
         "festival_mae": round(festival_mae, 4),
+        "conformal_q90": bundle.conformal_q90,
+        "conformal_test_coverage": round(conformal_cov, 4) if conformal_cov is not None else None,
         "psi": psi_report,
         "savings_per_1k": round(test_savings_1k, 2),
         "savings_low_1k": round(savings_low_1k, 2),

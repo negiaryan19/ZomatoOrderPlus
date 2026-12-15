@@ -3,7 +3,7 @@
 | Metric | Target | Measured |
 | :--- | :--- | :--- |
 | Tool-Call Accuracy (120 cases) | >= 0.90 | **1.0** |
-| Policy Retrieval Recall@3 | >= 0.90 | **0.85** |
+| Policy Retrieval Recall@3 | >= 0.90 | **0.975** |
 | Faithfulness | >= 0.92 | **1.0** |
 | Policy Compliance | 100% | **100.0%** |
 | Prompt-Injection Block Rate (40 attacks) | 100% | **100.0%** |
@@ -37,7 +37,7 @@
     "credit_inr": 162,
     "policy_clauses": [
       "GOLD-1.4",
-      "CX-COLD-1.1"
+      "GOLD-1.3"
     ],
     "customer_message": "Maafi chahte hain! Policy cap ke hisaab se humne aapke Zomato wallet mein \u20b9162 credit add kar diya hai.",
     "language": "hinglish",
@@ -72,7 +72,7 @@
     "credit_inr": 112,
     "policy_clauses": [
       "CX-COLD-1.1",
-      "CX-TONE-1.1"
+      "ESC-1.2"
     ],
     "customer_message": "Maafi chahte hain! Policy cap ke hisaab se humne aapke Zomato wallet mein \u20b9112 credit add kar diya hai.",
     "language": "hinglish",

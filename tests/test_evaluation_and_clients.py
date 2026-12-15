@@ -13,7 +13,7 @@ from orderpulse.agent.llm_client import (
     DeterministicOfflineLLMClient,
     OpenAICompatibleLLMClient,
 )
-from orderpulse.api.deps import create_app_container
+from orderpulse.api.deps import _probe_ollama_model, _select_llm_client, create_app_container
 from orderpulse.config import Settings
 from orderpulse.core.schemas import Message, PolicyChunk, ResolutionDecision
 from orderpulse.data.dev_seed import generate_dev_orders_csv
@@ -22,6 +22,11 @@ from orderpulse.data.loaders import load_raw_orders
 from orderpulse.evaluation.eval_data_builder import build_eval_sets
 from orderpulse.evaluation.load_test import run_load_test
 from orderpulse.evaluation.model_eval import compute_psi
+from orderpulse.evaluation.ops_snapshot import (
+    compute_zone_risk_summary,
+    load_eval_reports,
+    read_recent_jsonl,
+)
 from orderpulse.evaluation.rag_eval import run_rag_evaluation
 from orderpulse.features.pipeline import (
     CATEGORICAL_FEATURE_COLS,
@@ -317,3 +322,70 @@ async def test_rag_eval_load_test_and_container_init(sample_raw_csv: Path, tmp_p
         assert int(str(err_summary["risk_errors"])) > 0
         assert int(str(err_summary["agent_errors"])) == 2
         assert err_summary["agent_p95_ms"] == 0.0
+
+
+def test_ollama_auto_discovery_and_ops_snapshot_and_dashboard(tmp_path: Path) -> None:
+    """Verify Ollama model probe/selection, Ops snapshot helpers, and headless Streamlit AppTest."""
+    import pandas as pd
+    from streamlit.testing.v1 import AppTest
+
+    req = httpx.Request("GET", "http://localhost:11434/api/tags")
+    found_resp = httpx.Response(200, json={"models": [{"name": "llama3.1:8b:latest"}]}, request=req)
+    with patch("orderpulse.api.deps.httpx.get", return_value=found_resp):
+        assert (
+            _probe_ollama_model("http://localhost:11434/v1", "llama3.1:8b") == "llama3.1:8b:latest"
+        )
+        client = _select_llm_client(Settings(llm_provider="ollama", model_name="llama3.1:8b"))
+        assert isinstance(client, OpenAICompatibleLLMClient)
+
+    with patch(
+        "orderpulse.api.deps.httpx.get", side_effect=httpx.ConnectError("down", request=req)
+    ):
+        assert isinstance(
+            _select_llm_client(Settings(llm_provider="ollama")), DeterministicOfflineLLMClient
+        )
+
+    empty_zones = compute_zone_risk_summary(pd.DataFrame())
+    assert empty_zones.empty
+    sample_df = pd.DataFrame(
+        [
+            {
+                "order_id": "O-1",
+                "zone_id": "BLR-KRM-01",
+                "city": "Bengaluru",
+                "delay_min": 18,
+                "sla_breach": 1,
+                "zone_density_60m": 4.0,
+                "drop_lat": 12.93,
+                "drop_lon": 77.62,
+            },
+            {
+                "order_id": "O-2",
+                "zone_id": "BLR-KRM-01",
+                "city": "Bengaluru",
+                "delay_min": 6,
+                "sla_breach": 0,
+                "zone_density_60m": 2.0,
+                "drop_lat": 12.93,
+                "drop_lon": 77.62,
+            },
+        ]
+    )
+    zones = compute_zone_risk_summary(sample_df)
+    assert zones.iloc[0]["orders"] == 2
+    assert zones.iloc[0]["sla_breach_rate"] == pytest.approx(50.0)
+
+    jsonl_path = tmp_path / "ledger.jsonl"
+    jsonl_path.write_text('{"id": 1}\nnot-json\n{"id": 2}\n', encoding="utf-8")
+    recs = read_recent_jsonl(jsonl_path, limit=5)
+    assert [r["id"] for r in recs] == [2, 1]
+
+    rep_dir = tmp_path / "reports"
+    rep_dir.mkdir(parents=True, exist_ok=True)
+    (rep_dir / "rag_eval.json").write_text('{"best_recall_at_3": 0.975}', encoding="utf-8")
+    loaded = load_eval_reports(rep_dir)
+    assert loaded["rag_eval"]["best_recall_at_3"] == 0.975
+
+    dashboard_file = Path(__file__).resolve().parent.parent / "dashboard" / "app.py"
+    at = AppTest.from_file(str(dashboard_file)).run(timeout=20)
+    assert not at.exception

@@ -1,37 +1,37 @@
 {
   "n_queries": 60,
-  "best_alpha": 0.7,
-  "best_recall_at_3": 0.85,
-  "best_mrr": 0.7847,
-  "p95_latency_ms": 9.66,
+  "best_alpha": 0.5,
+  "best_recall_at_3": 0.975,
+  "best_mrr": 0.9,
+  "p95_latency_ms": 10.18,
   "alpha_sweep": [
     {
       "alpha": 0.0,
-      "recall_at_3": 0.8083,
-      "hit_rate_at_3": 0.8333,
-      "mrr": 0.765,
-      "p95_latency_ms": 11.5
+      "recall_at_3": 0.9417,
+      "hit_rate_at_3": 0.9667,
+      "mrr": 0.8806,
+      "p95_latency_ms": 14.36
     },
     {
       "alpha": 0.5,
-      "recall_at_3": 0.8417,
-      "hit_rate_at_3": 0.8667,
-      "mrr": 0.7692,
-      "p95_latency_ms": 9.65
+      "recall_at_3": 0.975,
+      "hit_rate_at_3": 1.0,
+      "mrr": 0.9,
+      "p95_latency_ms": 10.18
     },
     {
       "alpha": 0.7,
-      "recall_at_3": 0.85,
-      "hit_rate_at_3": 0.9,
-      "mrr": 0.7847,
-      "p95_latency_ms": 9.66
+      "recall_at_3": 0.9667,
+      "hit_rate_at_3": 0.9833,
+      "mrr": 0.9125,
+      "p95_latency_ms": 9.89
     },
     {
       "alpha": 1.0,
-      "recall_at_3": 0.8167,
-      "hit_rate_at_3": 0.85,
-      "mrr": 0.7756,
-      "p95_latency_ms": 68.76
+      "recall_at_3": 0.9333,
+      "hit_rate_at_3": 0.95,
+      "mrr": 0.9097,
+      "p95_latency_ms": 10.6
     }
   ]
 }

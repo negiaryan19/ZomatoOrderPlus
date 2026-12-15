@@ -19,8 +19,10 @@ from orderpulse.features.pipeline import (
 from orderpulse.models.calibration import (
     TemperatureScaler,
     calibrate_logits,
+    conformal_interval_coverage,
     cost_optimal_threshold,
     ece,
+    fit_conformal_quantile,
 )
 from orderpulse.models.dataset import (
     TEXT_EMBEDDING_DIM,
@@ -231,3 +233,53 @@ def test_trainer_singleton_trailing_batch_and_cache_invalidation(
         trainer.fit(tr_loader, empty_loader)
     with pytest.raises(ValueError, match="empty DataLoader"):
         predict_dataset(model, empty_loader)
+
+
+def test_conformal_quantile_coverage_and_integrated_gradients(
+    sample_raw_csv: Path, tmp_path: Path
+) -> None:
+    """Verify split conformal 90% coverage helper, conformal intervals, and IG driver strings."""
+    rng = np.random.default_rng(7)
+    val_preds = rng.uniform(5.0, 25.0, size=200)
+    val_targets = val_preds + rng.normal(0.0, 2.5, size=200)
+    q_hat = fit_conformal_quantile(val_preds, val_targets, alpha=0.10)
+    assert q_hat > 0.0
+    test_preds = rng.uniform(5.0, 25.0, size=200)
+    test_targets = test_preds + rng.normal(0.0, 2.5, size=200)
+    assert conformal_interval_coverage(test_preds, test_targets, q_hat) >= 0.80
+
+    _, pipeline, _ = _build_mini_features(sample_raw_csv)
+    vocab_sizes = {c: len(pipeline.cat_vocabs[c]) for c in CATEGORICAL_FEATURE_COLS}
+    arch = ModelArchConfig(vocab_sizes=vocab_sizes)
+    model = OrderPulseNet(arch)
+
+    registry = ModelRegistry(tmp_path / "models")
+    registry.save(
+        "v_conf",
+        model,
+        arch,
+        {"mae": 2.9},
+        {"temperature": 1.1, "tau_star": 0.45, "conformal_q90": 4.2, "conformal_coverage": 0.90},
+        pipeline,
+    )
+    bundle = registry.load("v_conf")
+    predictor = OrderPulsePredictor(bundle=bundle)
+    pred = predictor.predict_sync(
+        OrderFeatures(
+            order_id="ZMT-BLR-20260615-000777",
+            restaurant_id="RST-BLR-0001",
+            zone_id="BLR-ZONE-01",
+            order_placed_at=datetime.now(UTC),
+            distance_km=5.4,
+            weather="Stormy",
+            traffic_density="Jam",
+            is_festival=True,
+            kitchen_note="biryani delayed",
+        )
+    )
+    assert pred.delay_interval_low is not None and pred.delay_interval_high is not None
+    assert pred.delay_interval_coverage == pytest.approx(0.90)
+    assert pred.delay_interval_low == pytest.approx(pred.predicted_delay_min - 4.2, abs=0.05)
+    assert pred.delay_interval_high == pytest.approx(pred.predicted_delay_min + 4.2, abs=0.05)
+    assert len(pred.top_drivers) == 3
+    assert any(d.endswith("m)") and ("+" in d or "-" in d) for d in pred.top_drivers)
