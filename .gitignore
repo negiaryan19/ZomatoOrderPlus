@@ -19,6 +19,7 @@ data/raw/*.csv
 data/raw/*.parquet
 data/processed/*.parquet
 data/processed/*.pkl
+data/processed/*.sha256
 
 # OS & Editor
 .DS_Store

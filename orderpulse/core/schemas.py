@@ -1,5 +1,6 @@
 """Core Pydantic v2 domain models shared across protocols, tools, agent, and API."""
 
+import math
 import re
 from datetime import datetime
 from typing import Literal
@@ -220,18 +221,21 @@ class ActionResult(BaseModel):
 
 
 def to_float(value: object, default: float = 0.0) -> float:
-    """Safely coerce a dynamically typed scalar to ``float``."""
+    """Safely coerce a dynamically typed scalar to finite ``float``."""
     if value is None or isinstance(value, bool):
         return default
     if isinstance(value, (int, float)):
-        return float(value)
+        parsed = float(value)
+        return parsed if math.isfinite(parsed) else default
     if isinstance(value, str):
         try:
-            return float(value)
+            parsed = float(value)
+            return parsed if math.isfinite(parsed) else default
         except ValueError:
             return default
     try:
-        return float(str(value))
+        parsed = float(str(value))
+        return parsed if math.isfinite(parsed) else default
     except ValueError:
         return default
 
@@ -243,13 +247,15 @@ def to_int(value: object, default: int = 0) -> int:
     if isinstance(value, int):
         return value
     if isinstance(value, float):
-        return int(value)
+        return int(value) if math.isfinite(value) else default
     if isinstance(value, str):
         try:
-            return int(float(value))
+            parsed = float(value)
+            return int(parsed) if math.isfinite(parsed) else default
         except ValueError:
             return default
     try:
-        return int(float(str(value)))
+        parsed = float(str(value))
+        return int(parsed) if math.isfinite(parsed) else default
     except ValueError:
         return default
