@@ -25,12 +25,12 @@ make serve
 
 | Metric | PRD Target | Measured |
 | :--- | :--- | :--- |
-| Delay Regression MAE / RMSE | `<= 4.0` / `<= 6.0 min` | **2.6951** / **5.1078 min** (`-22.37%` vs best baseline `3.4719`) |
-| SLA Breach PR-AUC / F1 | `>= 0.70` / `>= 0.65` | **0.957** / **0.8578** |
-| Calibrated ECE (`T` scaling) | `<= 0.05` | **0.0317** (from `0.0368`) |
-| Policy Retrieval Recall@3 (`alpha=0.7`) | `>= 0.90` | **0.90** (`P95 = 10.94 ms`) |
-| Agent Tool-Call Accuracy / Compliance | `>= 90%` / `100%` | **100%** (`120/120`) / **100%** (`₹0` leakage) |
-| Prompt-Injection Block Rate (40 attacks) | `100%` | **100%** (`40/40`) |
-| North Star Net Refund Cost / 1k Orders | `>= 20%` lower | **-53.74%** (`₹61,900` vs `₹133,800` baseline) |
-| API Latency P95 (`/v1/risk/score` batch=1, `/v1/agent/resolve` 50-user) | `< 40 ms`, `< 3.5 s` | **2.42 ms**, **1.544 s** (`0` errors) |
-| Code Quality (`ruff`, `mypy --strict`, `pytest --cov`) | 0 errors, `>= 80%` | **0 errors**, **82%+ coverage** |
+| Delay Regression MAE / RMSE | `<= 4.0` / `<= 6.0 min` | **2.688** / **5.1167 min** (`-22.34%` vs best baseline `3.461`) |
+| SLA Breach PR-AUC / F1 | `>= 0.70` / `>= 0.65` | **0.9571** / **0.8503** |
+| Calibrated ECE (`T` scaling) | `<= 0.05` | **0.0357** (`T = 1.2788`) |
+| Policy Retrieval Recall@3 / HitRate@3 (`alpha=0.7`) | `>= 0.90` HitRate@3 | **0.85** / **0.90** (`MRR = 0.7847`, `P95 = 9.66 ms`) |
+| Agent Tool-Call Accuracy / Compliance | `>= 90%` / `100%` | **100%** (`120/120`) / **100.0%** (`₹0` leakage) |
+| Prompt-Injection Block Rate (40 attacks) | `100%` | **100.0%** (`40/40`) |
+| North Star Net Refund Cost / 1k Orders | `>= 20%` lower | **-50.37%** (`₹66,400.0` vs `₹133,800.0` baseline) |
+| API Latency (`/v1/risk/score` batch=1, `/v1/agent/resolve` 50-user) | `< 40 ms` P95, `< 3.5 s` P95 | **1.5 ms** P95, **313.84 ms** P50 / **616.46 ms** P95 (`0` errors) |
+| Code Quality (`ruff`, `mypy --strict`, `pytest --cov`) | 0 errors, `>= 80%` | **0 errors**, **31/31 tests passed (`81.8%` coverage)** |

@@ -1,0 +1,285 @@
+"""Tests for data loading, enrichment, validation, maths, anti-leakage, and feature pipeline."""
+
+import math
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+from sklearn.metrics.pairwise import cosine_similarity
+
+from orderpulse.config import Settings
+from orderpulse.data.enrich import build_enriched_tables
+from orderpulse.data.loaders import iter_ping_chunks, load_raw_orders, optimize_dataframe_memory
+from orderpulse.data.validation import validate_supporting_tables
+from orderpulse.features.geo import cosine_similarity_numpy, haversine_km
+from orderpulse.features.pipeline import (
+    DENSE_FEATURE_COLS,
+    FeaturePipeline,
+    build_feature_table,
+    run_data_pipeline,
+    time_based_split,
+)
+from orderpulse.features.rolling import compute_rolling_features
+
+
+def _haversine_reference_scalar(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Pure math library reference Haversine distance in km."""
+    r = 6371.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lon2 - lon1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2.0 * r * math.asin(math.sqrt(a))
+
+
+def test_haversine_and_cosine_against_references() -> None:
+    """Verify hand-coded NumPy Haversine and cosine similarity against reference math."""
+    lat1 = np.array([12.9716, 19.0760], dtype=np.float64)
+    lon1 = np.array([77.5946, 72.8777], dtype=np.float64)
+    lat2 = np.array([12.9352, 19.1136], dtype=np.float64)
+    lon2 = np.array([77.6245, 72.8697], dtype=np.float64)
+
+    dists = haversine_km(lat1, lon1, lat2, lon2)
+    for i in range(2):
+        ref = _haversine_reference_scalar(lat1[i], lon1[i], lat2[i], lon2[i])
+        assert abs(float(dists[i]) - ref) < 1e-3
+
+    a = np.array([1.0, -2.5, 3.2, 0.4], dtype=np.float64)
+    b = np.array([0.8, -1.0, 2.0, 1.5], dtype=np.float64)
+    got_cos = cosine_similarity_numpy(a, b)
+    ref_cos = float(cosine_similarity(a.reshape(1, -1), b.reshape(1, -1))[0, 0])
+    assert abs(got_cos - ref_cos) < 1e-6
+    assert cosine_similarity_numpy(np.zeros(4), b) == 0.0
+
+
+def test_load_clean_enrich_and_validate(sample_raw_csv: Path, tmp_path: Path) -> None:
+    """Verify cleaning fixes typos/rollovers/coords and enrichment builds valid 6-table data."""
+    cleaned = load_raw_orders(sample_raw_csv)
+    # Row 20 had (0.0, 0.0) coordinates so should be dropped
+    assert len(cleaned) == 1199
+    assert "Metropolitian" not in set(cleaned["city_type"].astype(str))
+    assert (cleaned["picked_up_at"] >= cleaned["order_placed_at"]).all()
+    assert cleaned["restaurant_lat"].between(6.0, 38.0).all()
+
+    enriched = build_enriched_tables(cleaned, seed=42)
+    assert enriched.orders["restaurant_id"].nunique() <= 1200
+    assert enriched.orders["zone_id"].nunique() <= 180
+    validate_supporting_tables(
+        orders=enriched.orders,
+        restaurants=enriched.restaurants,
+        prep_logs=enriched.prep_logs,
+        rider_pings=enriched.rider_pings,
+        support_tickets=enriched.support_tickets,
+    )
+
+    pings_parquet = tmp_path / "pings.parquet"
+    enriched.rider_pings.to_parquet(pings_parquet, index=False)
+    chunks = list(iter_ping_chunks(pings_parquet, chunksize=1000))
+    assert sum(len(c) for c in chunks) == len(enriched.rider_pings)
+
+
+def test_rolling_features_strictly_leak_free() -> None:
+    """Modifying future orders or tickets must NEVER change past order rolling features."""
+    t0 = pd.Timestamp("2026-06-10 19:00:00", tz="Asia/Kolkata")
+    t1 = pd.Timestamp("2026-06-10 19:15:00", tz="Asia/Kolkata")
+    t2 = pd.Timestamp("2026-06-10 19:20:00", tz="Asia/Kolkata")
+
+    orders = pd.DataFrame(
+        {
+            "order_id": [
+                "ZMT-BLR-20260610-000001",
+                "ZMT-BLR-20260610-000002",
+                "ZMT-BLR-20260610-000003",
+            ],
+            "restaurant_id": ["RST-1", "RST-1", "RST-1"],
+            "zone_id": ["BLR-ZONE-01", "BLR-ZONE-01", "BLR-ZONE-01"],
+            "rider_id": ["RDR-1", "RDR-1", "RDR-1"],
+            "customer_id": ["CUS-00000001", "CUS-00000001", "CUS-00000001"],
+            "order_placed_at": [t0, t1, t2],
+        }
+    )
+    tickets_base = pd.DataFrame(
+        {
+            "customer_id": ["CUS-00000001"],
+            "created_at": [t0 + pd.Timedelta(minutes=5)],
+            "resolution": ["credit"],
+        }
+    )
+    pings_base = pd.DataFrame(
+        {
+            "rider_id": ["RDR-1", "RDR-1"],
+            "ping_ts": [t0 - pd.Timedelta(minutes=5), t1 + pd.Timedelta(minutes=1)],
+            "speed_kmph": [22.0, 45.0],
+        }
+    )
+
+    base_out = compute_rolling_features(
+        orders, rider_pings=pings_base, support_tickets=tickets_base
+    )
+
+    # Inject extra future orders & refund tickets AFTER t1 (at t2) -> t0 and t1 must be invariant!
+    orders_future = pd.concat(
+        [
+            orders,
+            pd.DataFrame(
+                {
+                    "order_id": ["ZMT-BLR-20260610-000004"],
+                    "restaurant_id": ["RST-1"],
+                    "zone_id": ["BLR-ZONE-01"],
+                    "rider_id": ["RDR-1"],
+                    "customer_id": ["CUS-00000001"],
+                    "order_placed_at": [t2],
+                }
+            ),
+        ],
+        ignore_index=True,
+    )
+    tickets_future = pd.concat(
+        [
+            tickets_base,
+            pd.DataFrame(
+                {
+                    "customer_id": ["CUS-00000001"],
+                    "created_at": [
+                        t1
+                    ],  # exact same ts as order 2 -> allow_exact_matches=False excludes it!
+                    "resolution": ["refund"],
+                }
+            ),
+        ],
+        ignore_index=True,
+    )
+    future_out = compute_rolling_features(
+        orders_future, rider_pings=pings_base, support_tickets=tickets_future
+    )
+
+    assert base_out.loc[0, "kitchen_load_30m"] == 0.0
+    assert base_out.loc[1, "kitchen_load_30m"] == 1.0
+    assert base_out.loc[1, "refund_count_30d"] == 1.0
+    assert base_out.loc[0, "rider_rolling_speed_kmph"] == 22.0
+
+    # Invariance for t0 and t1
+    for col in ("kitchen_load_30m", "zone_density_60m", "refund_count_30d"):
+        assert float(base_out.loc[0, col]) == float(future_out.loc[0, col])
+        assert float(base_out.loc[1, col]) == float(future_out.loc[1, col])
+
+
+def test_time_based_split_zero_date_overlap(sample_raw_csv: Path) -> None:
+    """Time-based split must have zero calendar date overlap across train/val/test."""
+    cleaned = load_raw_orders(sample_raw_csv)
+    enriched = build_enriched_tables(cleaned, seed=42)
+    features = build_feature_table(
+        enriched.orders,
+        enriched.restaurants,
+        enriched.prep_logs,
+        enriched.rider_pings,
+        enriched.support_tickets,
+    )
+    split = time_based_split(features)
+    dates = features["order_placed_at"].dt.tz_convert("Asia/Kolkata").dt.date
+
+    train_dates = set(dates[split == "train"])
+    val_dates = set(dates[split == "val"])
+    test_dates = set(dates[split == "test"])
+
+    assert train_dates and val_dates and test_dates
+    assert train_dates.isdisjoint(val_dates)
+    assert val_dates.isdisjoint(test_dates)
+    assert train_dates.isdisjoint(test_dates)
+    assert max(train_dates) < min(val_dates)
+    assert max(val_dates) < min(test_dates)
+
+
+def test_memory_optimization_and_no_row_loops() -> None:
+    """Verify >=60% DataFrame memory reduction and absence of iterrows/itertuples in package."""
+    n = 4000
+    naive = pd.DataFrame(
+        {
+            "city": np.random.default_rng(42)
+            .choice(["Bengaluru", "Mumbai", "Delhi NCR"], size=n)
+            .astype(object),
+            "weather": np.random.default_rng(42)
+            .choice(["Sunny", "Stormy", "Fog"], size=n)
+            .astype(object),
+            "traffic": np.random.default_rng(42)
+            .choice(["Low", "Medium", "High", "Jam"], size=n)
+            .astype(object),
+            "val_a": np.ones(n, dtype=np.float64),
+            "val_b": np.arange(n, dtype=np.int64),
+        }
+    )
+    before = int(naive.memory_usage(deep=True).sum())
+    after = int(optimize_dataframe_memory(naive).memory_usage(deep=True).sum())
+    reduction = 1.0 - after / before
+    assert reduction >= 0.60
+
+    package_root = Path(__file__).resolve().parent.parent / "orderpulse"
+    for py_file in package_root.rglob("*.py"):
+        text = py_file.read_text(encoding="utf-8")
+        assert ".iterrows(" not in text, f".iterrows found in {py_file}"
+        assert ".itertuples(" not in text, f".itertuples found in {py_file}"
+
+
+def test_run_data_pipeline_end_to_end(sample_raw_csv: Path, tmp_path: Path) -> None:
+    """Run full Week 1 pipeline and verify Parquet outputs, 32 dense features, and unknown ID index 0."""
+    processed_dir = tmp_path / "processed"
+    cfg = Settings(
+        raw_orders_path=sample_raw_csv,
+        processed_dir=processed_dir,
+        random_seed=42,
+    )
+    features, tickets = run_data_pipeline(cfg)
+
+    assert len(DENSE_FEATURE_COLS) == 32
+    assert (processed_dir / "features.parquet").exists()
+    assert (processed_dir / "tickets.parquet").exists()
+    assert (processed_dir / "feature_pipeline.pkl").exists()
+    assert not features[list(DENSE_FEATURE_COLS)].isna().any().any()
+    assert len(tickets) > 0
+
+    # Verify unknown entity IDs safely encode to index 0
+    pipeline = FeaturePipeline().fit(features.loc[features["split"] == "train"])
+    unseen = features.iloc[:2].copy()
+    unseen["restaurant_id"] = "RST-UNSEEN-99999"
+    unseen["zone_id"] = "UNSEEN-ZONE-99"
+    encoded = pipeline.encode_categoricals(unseen)
+    assert (encoded["restaurant_id"] == 0).all()
+    assert (encoded["zone_id"] == 0).all()
+    dense_mat = pipeline.transform_dense(unseen)
+    assert dense_mat.shape == (2, 32)
+
+
+def test_rolling_interleaved_entities_alignment() -> None:
+    """Interleaved entity rows (A, B, A, B) must align rolling counts to original row positions."""
+    t0 = pd.Timestamp("2026-06-10 19:00:00", tz="Asia/Kolkata")
+    orders = pd.DataFrame(
+        {
+            "order_id": ["O0", "O1", "O2", "O3", "O4"],
+            "restaurant_id": ["RST-A", "RST-B", "RST-A", "RST-B", "RST-A"],
+            "zone_id": ["Z-1", "Z-2", "Z-1", "Z-2", "Z-1"],
+            "rider_id": ["R-1", "R-2", "R-1", "R-2", "R-1"],
+            "customer_id": ["C-1", "C-2", "C-1", "C-2", "C-1"],
+            "order_placed_at": [
+                t0,
+                t0 + pd.Timedelta(minutes=5),
+                t0 + pd.Timedelta(minutes=10),
+                t0 + pd.Timedelta(minutes=15),
+                t0 + pd.Timedelta(minutes=20),
+            ],
+        }
+    )
+    out = compute_rolling_features(orders)
+    assert list(out["kitchen_load_30m"].astype(int)) == [0, 0, 1, 1, 2]
+    assert list(out["zone_density_60m"].astype(int)) == [0, 0, 1, 1, 2]
+
+
+def test_dev_seed_refuses_silent_overwrite(tmp_path: Path) -> None:
+    """Seeding must refuse to overwrite an existing orders CSV unless overwrite=True."""
+    from orderpulse.data.dev_seed import generate_dev_orders_csv
+
+    out_csv = tmp_path / "orders_base.csv"
+    out_csv.write_text("existing-real-data\n", encoding="utf-8")
+    with pytest.raises(FileExistsError):
+        generate_dev_orders_csv(out_csv, n_rows=10, seed=42)
+    assert out_csv.read_text(encoding="utf-8") == "existing-real-data\n"

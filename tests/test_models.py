@@ -1,0 +1,233 @@
+"""Tests for OrderDataset, OrderPulseNet, one-batch overfit, calibration, and ModelRegistry."""
+
+from datetime import UTC, datetime
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from orderpulse.core.schemas import OrderFeatures
+from orderpulse.data.enrich import build_enriched_tables
+from orderpulse.data.loaders import load_raw_orders
+from orderpulse.features.pipeline import (
+    CATEGORICAL_FEATURE_COLS,
+    FeaturePipeline,
+    build_feature_table,
+    time_based_split,
+)
+from orderpulse.models.calibration import (
+    TemperatureScaler,
+    calibrate_logits,
+    cost_optimal_threshold,
+    ece,
+)
+from orderpulse.models.dataset import (
+    TEXT_EMBEDDING_DIM,
+    OrderDataset,
+    order_collate_fn,
+    precompute_kitchen_note_embeddings,
+)
+from orderpulse.models.network import ModelArchConfig, OrderPulseNet
+from orderpulse.models.registry import ModelRegistry, OrderPulsePredictor
+from orderpulse.models.trainer import (
+    TrainConfig,
+    Trainer,
+    predict_dataset,
+    run_one_batch_overfit_test,
+)
+
+
+def _build_mini_features(sample_raw_csv: Path) -> tuple[pd.DataFrame, FeaturePipeline, np.ndarray]:
+    cleaned = load_raw_orders(sample_raw_csv)
+    enriched = build_enriched_tables(cleaned, seed=42)
+    features = build_feature_table(
+        enriched.orders,
+        enriched.restaurants,
+        enriched.prep_logs,
+        enriched.rider_pings,
+        enriched.support_tickets,
+    )
+    features["split"] = time_based_split(features)
+    pipeline = FeaturePipeline().fit(features.loc[features["split"] == "train"])
+    features = pipeline.transform(features)
+    rng = np.random.default_rng(42)
+    fake_text = rng.normal(0.0, 0.1, size=(len(features), TEXT_EMBEDDING_DIM)).astype(np.float32)
+    return features, pipeline, fake_text
+
+
+def test_order_dataset_network_and_one_batch_overfit(sample_raw_csv: Path) -> None:
+    """Verify OrderDataset collation, OrderPulseNet shapes, and one-batch overfit."""
+    features, pipeline, text_embs = _build_mini_features(sample_raw_csv)
+    train_mask = (features["split"] == "train").to_numpy()
+    ds = OrderDataset(
+        features.loc[train_mask].reset_index(drop=True), pipeline, text_embs[train_mask]
+    )
+
+    batch = order_collate_fn([ds[i] for i in range(16)])
+    vocab_sizes = {c: len(pipeline.cat_vocabs[c]) for c in CATEGORICAL_FEATURE_COLS}
+    arch = ModelArchConfig(vocab_sizes=vocab_sizes)
+    net = OrderPulseNet(arch)
+    net.eval()
+
+    delay_pred, breach_logit = net(
+        batch["categoricals"],  # type: ignore[arg-type]
+        batch["dense"],  # type: ignore[arg-type]
+        batch["text_emb"],  # type: ignore[arg-type]
+    )
+    assert delay_pred.shape == (16,)
+    assert breach_logit.shape == (16,)
+
+    # Verify ablation modes run cleanly
+    onehot_net = OrderPulseNet(
+        ModelArchConfig(vocab_sizes=vocab_sizes, use_text=False, use_entity_embeddings=False)
+    )
+    onehot_net.eval()
+    d2, b2 = onehot_net(batch["categoricals"], batch["dense"], batch["text_emb"])  # type: ignore[arg-type]
+    assert d2.shape == (16,) and b2.shape == (16,)
+
+    init_loss, final_loss = run_one_batch_overfit_test(ds, arch, steps=120)
+    assert final_loss < init_loss * 0.15
+
+
+def test_temperature_scaler_ece_and_cost_threshold() -> None:
+    """Verify TemperatureScaler improves calibration ECE and finds optimal tau*."""
+    rng = np.random.default_rng(42)
+    true_probs = rng.uniform(0.05, 0.95, size=2000)
+    labels = (rng.random(2000) < true_probs).astype(np.float32)
+    # Overconfident logits (too sharp)
+    logits = np.log(true_probs / (1.0 - true_probs)) * 3.0
+
+    raw_probs = calibrate_logits(logits, 1.0)
+    scaler = TemperatureScaler()
+    temp = scaler.fit(logits, labels)
+    cal_probs = calibrate_logits(logits, temp)
+
+    assert temp > 1.5
+    assert ece(cal_probs, labels) < ece(raw_probs, labels)
+
+    cost_res = cost_optimal_threshold(cal_probs, labels)
+    assert 0.05 <= cost_res.optimal_threshold <= 0.95
+    assert cost_res.savings_per_1k > 0.0
+    assert cost_res.savings_high_c_reactive > cost_res.savings_low_c_reactive
+
+
+@pytest.mark.asyncio
+async def test_trainer_registry_and_predictor(sample_raw_csv: Path, tmp_path: Path) -> None:
+    """Verify Trainer loop, ModelRegistry save/promote/load, and async CPU prediction."""
+    features, pipeline, text_embs = _build_mini_features(sample_raw_csv)
+    tr_mask = (features["split"] == "train").to_numpy()
+    va_mask = (features["split"] == "val").to_numpy()
+
+    tr_ds = OrderDataset(features.loc[tr_mask].reset_index(drop=True), pipeline, text_embs[tr_mask])
+    va_ds = OrderDataset(features.loc[va_mask].reset_index(drop=True), pipeline, text_embs[va_mask])
+
+    from torch.utils.data import DataLoader
+
+    tr_loader = DataLoader(tr_ds, batch_size=64, shuffle=True, collate_fn=order_collate_fn)
+    va_loader = DataLoader(va_ds, batch_size=64, shuffle=False, collate_fn=order_collate_fn)
+
+    vocab_sizes = {c: len(pipeline.cat_vocabs[c]) for c in CATEGORICAL_FEATURE_COLS}
+    arch = ModelArchConfig(vocab_sizes=vocab_sizes)
+    model = OrderPulseNet(arch)
+    Trainer(model, TrainConfig(epochs=3, batch_size=64)).fit(tr_loader, va_loader)
+
+    registry = ModelRegistry(tmp_path / "models")
+    registry.save(
+        version="v1",
+        model=model,
+        arch=arch,
+        metrics={"mae": 3.5},
+        calibration={"temperature": 1.2, "ece_before": 0.08, "ece_after": 0.03, "tau_star": 0.45},
+        pipeline=pipeline,
+    )
+    registry.promote("v1")
+    bundle = registry.load()
+
+    predictor = OrderPulsePredictor(bundle=bundle)
+    pred = await predictor.predict(
+        OrderFeatures(
+            order_id="ZMT-BLR-20260615-000001",
+            restaurant_id="UNSEEN-REST",
+            zone_id="UNSEEN-ZONE",
+            order_placed_at=datetime.now(UTC),
+            distance_km=4.8,
+            weather="Stormy",
+            traffic_density="Jam",
+            is_festival=True,
+            kitchen_note="biryani delayed",
+        )
+    )
+    assert 0.0 <= pred.sla_breach_probability <= 1.0
+    assert pred.risk_band in {"LOW", "MEDIUM", "HIGH"}
+    assert len(pred.top_drivers) >= 2
+    assert pred.model_version == "orderpulse-net-v1"
+
+
+def test_trainer_singleton_trailing_batch_and_cache_invalidation(
+    sample_raw_csv: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify BatchNorm safety on singleton trailing batches, <2 overfit guard, and SHA cache invalidation."""
+    from torch.utils.data import DataLoader
+
+    features, pipeline, fake_text = _build_mini_features(sample_raw_csv)
+    # 3 train rows with batch_size=2 leaves a trailing batch of size 1 unless drop_last is enabled
+    train_df = features.loc[features["split"] == "train"].iloc[:3].reset_index(drop=True)
+    val_df = features.loc[features["split"] == "val"].iloc[:4].reset_index(drop=True)
+    train_ds = OrderDataset(train_df, pipeline, fake_text[: len(train_df)])
+    val_ds = OrderDataset(val_df, pipeline, fake_text[: len(val_df)])
+
+    vocab_sizes = {c: len(pipeline.cat_vocabs[c]) for c in CATEGORICAL_FEATURE_COLS}
+    arch = ModelArchConfig(vocab_sizes=vocab_sizes)
+    model = OrderPulseNet(arch)
+    drop_singleton = (len(train_ds) > 2) and (len(train_ds) % 2 == 1)
+    assert drop_singleton is True
+
+    tr_loader: DataLoader = DataLoader(
+        train_ds, batch_size=2, shuffle=True, drop_last=drop_singleton, collate_fn=order_collate_fn
+    )
+    va_loader: DataLoader = DataLoader(
+        val_ds, batch_size=4, shuffle=False, collate_fn=order_collate_fn
+    )
+    trainer = Trainer(model, TrainConfig(epochs=1, batch_size=2, patience=1))
+    trainer.fit(tr_loader, va_loader)
+    assert len(trainer.history) == 1
+
+    # Single-sample dataset must raise clear ValueError instead of failing mid-BatchNorm
+    one_ds = OrderDataset(train_df.iloc[:1], pipeline, fake_text[:1])
+    with pytest.raises(ValueError, match="at least 2"):
+        run_one_batch_overfit_test(one_ds, arch, steps=2)
+
+    # Cache invalidation when kitchen notes change under the same model name and cache path
+    calls = {"n": 0}
+
+    def _fake_encode(notes: list[str], model_name: str = "") -> np.ndarray:
+        _ = model_name
+        calls["n"] += 1
+        return np.full((len(notes), TEXT_EMBEDDING_DIM), float(calls["n"]), dtype=np.float32)
+
+    monkeypatch.setattr("orderpulse.models.dataset.encode_texts_minilm", _fake_encode)
+    cache_path = tmp_path / "notes.parquet"
+    df1 = pd.DataFrame({"order_id": ["O-1"], "kitchen_note": ["biryani delayed"]})
+    df2 = pd.DataFrame({"order_id": ["O-1"], "kitchen_note": ["soup spilled"]})
+    emb1 = precompute_kitchen_note_embeddings(df1, cache_path=cache_path)
+    assert calls["n"] == 1
+    emb2 = precompute_kitchen_note_embeddings(df1, cache_path=cache_path)
+    assert calls["n"] == 1 and np.allclose(emb1, emb2)
+    emb3 = precompute_kitchen_note_embeddings(df2, cache_path=cache_path)
+    assert calls["n"] == 2 and not np.allclose(emb1, emb3)
+
+    # TemperatureScaler property must match clamped forward temperature, and ablation has zero trainable per-entity params
+    scaler_clamped = TemperatureScaler(initial_temperature=100.0)
+    assert scaler_clamped.temperature == pytest.approx(20.0)
+    ablation_net = OrderPulseNet(
+        ModelArchConfig(vocab_sizes=vocab_sizes, use_entity_embeddings=False)
+    )
+    assert all(not p.requires_grad for p in ablation_net.onehot_projs.parameters())
+
+    # Trainer & predict_dataset reject empty loaders cleanly instead of reporting 0 val loss
+    empty_loader: DataLoader = DataLoader([], batch_size=2)
+    with pytest.raises(ValueError, match="Validation DataLoader"):
+        trainer.fit(tr_loader, empty_loader)
+    with pytest.raises(ValueError, match="empty DataLoader"):
+        predict_dataset(model, empty_loader)
