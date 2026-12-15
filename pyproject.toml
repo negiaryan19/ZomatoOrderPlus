@@ -43,6 +43,9 @@ dev = [
     "jupyter>=1.0",
     "ipykernel>=6.29",
 ]
+ui = [
+    "streamlit>=1.40",
+]
 
 [build-system]
 requires = ["hatchling"]
@@ -54,7 +57,7 @@ packages = ["orderpulse"]
 [tool.ruff]
 target-version = "py312"
 line-length = 100
-src = ["orderpulse", "tests"]
+src = ["orderpulse", "tests", "dashboard"]
 
 [tool.ruff.lint]
 select = [
