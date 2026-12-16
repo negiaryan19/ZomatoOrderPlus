@@ -1,5 +1,6 @@
 """Vectorised, seeded synthetic table builder extending ``orders`` into the 6-table dataset."""
 
+import datetime
 from dataclasses import dataclass
 
 import numpy as np
@@ -484,7 +485,7 @@ def build_enriched_tables(
     ready_offset = pd.to_timedelta(rng.uniform(1.0, 6.0, size=n), unit="m")
     food_ready_at = orders_enriched["picked_up_at"] - ready_offset
     food_ready_at = food_ready_at.where(
-        food_ready_at >= accepted_at, accepted_at + pd.Timedelta(minutes=1)
+        food_ready_at >= accepted_at, accepted_at + datetime.timedelta(minutes=1)
     )
     # ~3% missing food_ready_at (merchant forgot to tap)
     missing_ready_mask = rng.random(n) < 0.03

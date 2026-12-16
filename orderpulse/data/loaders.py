@@ -1,5 +1,6 @@
 """Typed raw data loaders, cleaning routines, and chunked ping generators."""
 
+import datetime
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -211,7 +212,7 @@ def load_raw_orders(path: Path) -> pd.DataFrame:
 
     # Midnight roll-over fix: picked up next morning (e.g. order 23:52, picked 00:05)
     rollover_mask = picked_naive < placed_naive
-    picked_naive = picked_naive.where(~rollover_mask, picked_naive + pd.Timedelta(days=1))
+    picked_naive = picked_naive.where(~rollover_mask, picked_naive + datetime.timedelta(days=1))
 
     order_placed_at = placed_naive.dt.tz_localize(
         "Asia/Kolkata", nonexistent="shift_forward", ambiguous="NaT"

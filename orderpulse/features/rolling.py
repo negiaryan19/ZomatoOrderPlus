@@ -1,5 +1,7 @@
 """Leak-free, time-windowed rolling and as-of historical feature computations."""
 
+import datetime
+
 import numpy as np
 import pandas as pd
 
@@ -92,7 +94,7 @@ def compute_rolling_features(
             by="rider_id",
             direction="backward",
             allow_exact_matches=False,
-            tolerance=pd.Timedelta("2h"),
+            tolerance=datetime.timedelta(hours=2),
         )
         speed_map = merged_pings.set_index("_orig_pos")["rider_speed_smooth"]
         sorted_df["rider_rolling_speed_kmph"] = (
@@ -117,7 +119,7 @@ def compute_rolling_features(
                     "_orig_pos": sorted_df["_orig_pos"].to_numpy(),
                     "customer_id": sorted_df["customer_id"].astype("string"),
                     "t_now": sorted_df["order_placed_at"],
-                    "t_30d_ago": sorted_df["order_placed_at"] - pd.Timedelta(days=30),
+                    "t_30d_ago": sorted_df["order_placed_at"] - datetime.timedelta(days=30),
                 }
             )
 

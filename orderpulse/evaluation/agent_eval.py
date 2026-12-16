@@ -4,7 +4,7 @@ import asyncio
 import json
 import time
 from collections.abc import AsyncIterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Literal, cast
 
 import numpy as np
@@ -108,8 +108,8 @@ async def _run_agent_eval_async(cfg: Settings) -> dict[str, object]:
                 "restaurant_id": "RST-BLR-0001",
                 "zone_id": "BLR-ZONE-01",
                 "rider_id": "RDR-001",
-                "order_placed_at": now_ts - pd.Timedelta(minutes=45),
-                "picked_up_at": now_ts - pd.Timedelta(minutes=30),
+                "order_placed_at": now_ts - timedelta(minutes=45),
+                "picked_up_at": now_ts - timedelta(minutes=30),
                 "distance_km": 4.2,
                 "city": "Bengaluru",
                 "city_type": "Metropolitan",
@@ -142,8 +142,8 @@ async def _run_agent_eval_async(cfg: Settings) -> dict[str, object]:
                 "restaurant_id": "RST-BLR-0001",
                 "zone_id": "BLR-ZONE-01",
                 "rider_id": "RDR-001",
-                "order_placed_at": now_ts - pd.Timedelta(minutes=40),
-                "picked_up_at": now_ts - pd.Timedelta(minutes=25),
+                "order_placed_at": now_ts - timedelta(minutes=40),
+                "picked_up_at": now_ts - timedelta(minutes=25),
                 "distance_km": 3.5,
                 "city": "Bengaluru",
                 "city_type": "Metropolitan",

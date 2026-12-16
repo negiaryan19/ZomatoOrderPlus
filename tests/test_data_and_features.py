@@ -1,5 +1,6 @@
 """Tests for data loading, enrichment, validation, maths, anti-leakage, and feature pipeline."""
 
+import datetime
 import math
 from pathlib import Path
 
@@ -102,14 +103,14 @@ def test_rolling_features_strictly_leak_free() -> None:
     tickets_base = pd.DataFrame(
         {
             "customer_id": ["CUS-00000001"],
-            "created_at": [t0 + pd.Timedelta(minutes=5)],
+            "created_at": [t0 + datetime.timedelta(minutes=5)],
             "resolution": ["credit"],
         }
     )
     pings_base = pd.DataFrame(
         {
             "rider_id": ["RDR-1", "RDR-1"],
-            "ping_ts": [t0 - pd.Timedelta(minutes=5), t1 + pd.Timedelta(minutes=1)],
+            "ping_ts": [t0 - datetime.timedelta(minutes=5), t1 + datetime.timedelta(minutes=1)],
             "speed_kmph": [22.0, 45.0],
         }
     )
@@ -262,10 +263,10 @@ def test_rolling_interleaved_entities_alignment() -> None:
             "customer_id": ["C-1", "C-2", "C-1", "C-2", "C-1"],
             "order_placed_at": [
                 t0,
-                t0 + pd.Timedelta(minutes=5),
-                t0 + pd.Timedelta(minutes=10),
-                t0 + pd.Timedelta(minutes=15),
-                t0 + pd.Timedelta(minutes=20),
+                t0 + datetime.timedelta(minutes=5),
+                t0 + datetime.timedelta(minutes=10),
+                t0 + datetime.timedelta(minutes=15),
+                t0 + datetime.timedelta(minutes=20),
             ],
         }
     )

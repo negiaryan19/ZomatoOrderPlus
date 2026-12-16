@@ -1,5 +1,6 @@
 """Shared pytest fixtures generating schema-exact raw order data for offline testing."""
 
+import datetime
 from pathlib import Path
 
 import numpy as np
@@ -43,7 +44,7 @@ def generate_synthetic_raw_orders_csv(path: Path, n_rows: int = 1200, seed: int 
 
     start_date = pd.Timestamp("2026-06-01")
     dates = [
-        (start_date + pd.Timedelta(days=int(d))).strftime("%d-%m-%Y")
+        (start_date + datetime.timedelta(days=int(d))).strftime("%d-%m-%Y")
         for d in rng.integers(0, 30, size=n_rows)
     ]
 
