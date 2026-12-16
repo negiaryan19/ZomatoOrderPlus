@@ -1,5 +1,6 @@
 """Tests for Policy RAG chunking, FAISS+BM25 HybridRetriever, tools, guardrails, and LangGraph agent."""
 
+import datetime
 import re
 from pathlib import Path
 
@@ -115,8 +116,10 @@ async def test_hybrid_retriever_and_toolkit(tmp_path: Path) -> None:
                 "restaurant_id": "RST-BLR-0001",
                 "zone_id": "BLR-ZONE-01",
                 "rider_id": "RDR-1",
-                "order_placed_at": pd.Timestamp.now(tz="Asia/Kolkata") - pd.Timedelta(minutes=45),
-                "picked_up_at": pd.Timestamp.now(tz="Asia/Kolkata") - pd.Timedelta(minutes=25),
+                "order_placed_at": pd.Timestamp.now(tz="Asia/Kolkata")
+                - datetime.timedelta(minutes=45),
+                "picked_up_at": pd.Timestamp.now(tz="Asia/Kolkata")
+                - datetime.timedelta(minutes=25),
                 "distance_km": 4.2,
                 "city": "Bengaluru",
                 "city_type": "Metropolitan",
@@ -250,8 +253,10 @@ async def test_langgraph_agent_normal_injection_and_fallback(tmp_path: Path) -> 
                 "restaurant_id": "RST-BLR-0001",
                 "zone_id": "BLR-ZONE-01",
                 "rider_id": "RDR-1",
-                "order_placed_at": pd.Timestamp.now(tz="Asia/Kolkata") - pd.Timedelta(minutes=45),
-                "picked_up_at": pd.Timestamp.now(tz="Asia/Kolkata") - pd.Timedelta(minutes=25),
+                "order_placed_at": pd.Timestamp.now(tz="Asia/Kolkata")
+                - datetime.timedelta(minutes=45),
+                "picked_up_at": pd.Timestamp.now(tz="Asia/Kolkata")
+                - datetime.timedelta(minutes=25),
                 "distance_km": 4.2,
                 "city": "Bengaluru",
                 "city_type": "Metropolitan",
@@ -545,8 +550,10 @@ async def test_agent_audit_failure_still_returns_committed_credit_and_idempotent
                 "restaurant_id": "RST-BLR-0001",
                 "zone_id": "BLR-ZONE-01",
                 "rider_id": "RDR-1",
-                "order_placed_at": pd.Timestamp.now(tz="Asia/Kolkata") - pd.Timedelta(minutes=45),
-                "picked_up_at": pd.Timestamp.now(tz="Asia/Kolkata") - pd.Timedelta(minutes=25),
+                "order_placed_at": pd.Timestamp.now(tz="Asia/Kolkata")
+                - datetime.timedelta(minutes=45),
+                "picked_up_at": pd.Timestamp.now(tz="Asia/Kolkata")
+                - datetime.timedelta(minutes=25),
                 "distance_km": 4.2,
                 "city": "Bengaluru",
                 "city_type": "Metropolitan",

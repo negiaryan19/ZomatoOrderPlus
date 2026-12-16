@@ -1,4 +1,4 @@
-.PHONY: install dev-data data train eval serve dashboard test lint format typecheck check all
+.PHONY: install dev-data data train eval serve dashboard test lint format typecheck check clean all
 
 PYTHON := .venv/bin/python
 UV := uv
@@ -41,5 +41,9 @@ typecheck:
 	.venv/bin/mypy --strict orderpulse/
 
 check: lint typecheck test
+
+clean:
+	rm -rf .pytest_cache .mypy_cache .ruff_cache .coverage htmlcov coverage.xml reports/.DS_Store
+	find orderpulse tests dashboard -name "__pycache__" -type d -exec rm -rf {} +
 
 all: data train eval serve

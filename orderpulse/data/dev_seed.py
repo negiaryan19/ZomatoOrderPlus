@@ -6,6 +6,7 @@ traffic, festival surge, batching, restaurant prep, and hourly load) so downstre
 models, calibration, and agent workflows can be trained and verified end-to-end.
 """
 
+import datetime
 import sys
 from pathlib import Path
 
@@ -69,7 +70,9 @@ def generate_dev_orders_csv(
     # 30-day span so chronological train/val/test split has clean day boundaries
     day_offsets = rng.integers(0, 30, size=n_rows)
     start_date = pd.Timestamp("2026-06-01")
-    dates = [(start_date + pd.Timedelta(days=int(d))).strftime("%d-%m-%Y") for d in day_offsets]
+    dates = [
+        (start_date + datetime.timedelta(days=int(d))).strftime("%d-%m-%Y") for d in day_offsets
+    ]
 
     # Realistic meal-hour distribution (peaks at lunch 12-14 and dinner 19-22)
     hour_choices = np.array([8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23])
