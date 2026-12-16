@@ -20,7 +20,8 @@ jobs:
 
       - name: Create venv and install dependencies
         run: |
-          uv venv --python 3.12
+          uv venv --clear --python 3.12
+          uv pip install --python .venv/bin/python --default-index https://download.pytorch.org/whl/cpu --index https://pypi.org/simple "torch>=2.0"
           uv pip install --python .venv/bin/python -e ".[dev,ui]"
 
       - name: Lint and format check (ruff)
