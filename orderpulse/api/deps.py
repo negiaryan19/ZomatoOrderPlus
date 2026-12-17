@@ -52,6 +52,8 @@ def _probe_ollama_model(base_url: str, configured_model: str) -> str | None:
         models = resp.json().get("models", [])
     except Exception:
         return None
+    if not isinstance(models, list):
+        return None
     available = {str(m.get("name", "")) for m in models if isinstance(m, dict)}
     if configured_model in available:
         return configured_model
@@ -88,7 +90,7 @@ def _select_llm_client(
 
 
 def _build_note_cache(processed_dir: object) -> dict[str, np.ndarray]:
-    """Load precomputed kitchen_note embeddings into an O(1) lookup dictionary."""
+    """Load precomputed kitchen_note embeddings after validating row and order_id alignment."""
     from pathlib import Path
 
     p_dir = Path(str(processed_dir))
@@ -96,8 +98,23 @@ def _build_note_cache(processed_dir: object) -> dict[str, np.ndarray]:
     emb_path = p_dir / "kitchen_note_embeddings.parquet"
     if not (feat_path.exists() and emb_path.exists()):
         return {}
-    notes = pd.read_parquet(feat_path, columns=["kitchen_note"])["kitchen_note"].astype(str)
+    features_meta = pd.read_parquet(feat_path, columns=["order_id", "kitchen_note"])
     embs_df = pd.read_parquet(emb_path)
+    if len(features_meta) != len(embs_df):
+        _logger.warning(
+            "stale_note_embeddings_ignored",
+            feat_rows=len(features_meta),
+            emb_rows=len(embs_df),
+        )
+        return {}
+    if "order_id" in embs_df.columns and not (
+        features_meta["order_id"].astype(str).reset_index(drop=True)
+        == embs_df["order_id"].astype(str).reset_index(drop=True)
+    ).all():
+        _logger.warning("misaligned_note_embeddings_ignored", rows=len(features_meta))
+        return {}
+
+    notes = features_meta["kitchen_note"].astype(str)
     emb_cols = [f"emb_{i}" for i in range(TEXT_EMBEDDING_DIM)]
     emb_mat = embs_df[emb_cols].to_numpy(dtype=np.float32)
     cache: dict[str, np.ndarray] = {}
@@ -123,7 +140,8 @@ def create_app_container(
     artifacts_dir = cfg.resolve_path(cfg.artifacts_dir)
 
     registry = ModelRegistry(models_dir)
-    bundle = registry.load(cfg.model_version if (models_dir / cfg.model_version).exists() else None)
+    pinned_version = cfg.model_version.strip() or None
+    bundle = registry.load(pinned_version)
 
     embedder = PolicyEmbedder(model_name=cfg.embedding_model_name)
     note_cache = _build_note_cache(processed_dir)
@@ -144,10 +162,13 @@ def create_app_container(
         OrderStore.from_processed_dir(
             processed_dir=processed_dir,
             ledger_path=artifacts_dir / "credit_ledger.jsonl",
+            allow_synthetic_orders=cfg.allow_synthetic_orders,
         )
         if (processed_dir / "features.parquet").exists()
         else OrderStore(
-            features_df=pd.DataFrame(), ledger_path=artifacts_dir / "credit_ledger.jsonl"
+            features_df=pd.DataFrame(),
+            ledger_path=artifacts_dir / "credit_ledger.jsonl",
+            allow_synthetic_orders=cfg.allow_synthetic_orders,
         )
     )
 

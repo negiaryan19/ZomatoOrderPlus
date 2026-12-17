@@ -54,10 +54,16 @@ def encode_texts_minilm(
     Returns:
         Array of shape ``(len(texts), 384)`` with ``float32`` unit-norm rows.
     """
+    if not texts:
+        return np.zeros((0, TEXT_EMBEDDING_DIM), dtype=np.float32)
+
     unique_texts = list(dict.fromkeys(texts))
     from sentence_transformers import SentenceTransformer
 
-    encoder = SentenceTransformer(model_name, device="cpu")
+    try:
+        encoder = SentenceTransformer(model_name, device="cpu", local_files_only=True)
+    except Exception:
+        encoder = SentenceTransformer(model_name, device="cpu")
     unique_embs = encoder.encode(
         unique_texts,
         batch_size=64,
@@ -67,8 +73,6 @@ def encode_texts_minilm(
     ).astype(np.float32)
 
     lookup = {txt: unique_embs[idx] for idx, txt in enumerate(unique_texts)}
-    if not texts:
-        return np.zeros((0, TEXT_EMBEDDING_DIM), dtype=np.float32)
     return cast(NDArray[np.float32], np.vstack([lookup[t] for t in texts]).astype(np.float32))
 
 

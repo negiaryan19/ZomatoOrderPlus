@@ -13,7 +13,12 @@ from orderpulse.agent.llm_client import (
     DeterministicOfflineLLMClient,
     OpenAICompatibleLLMClient,
 )
-from orderpulse.api.deps import _probe_ollama_model, _select_llm_client, create_app_container
+from orderpulse.api.deps import (
+    _build_note_cache,
+    _probe_ollama_model,
+    _select_llm_client,
+    create_app_container,
+)
 from orderpulse.config import Settings
 from orderpulse.core.schemas import Message, PolicyChunk, ResolutionDecision
 from orderpulse.data.dev_seed import generate_dev_orders_csv
@@ -323,6 +328,29 @@ async def test_rag_eval_load_test_and_container_init(sample_raw_csv: Path, tmp_p
         assert int(str(err_summary["agent_errors"])) == 2
         assert err_summary["agent_p95_ms"] == 0.0
 
+    # Non-200 HTTP responses must be counted as errors and excluded from latency percentiles
+    seen_agent_auth: list[str] = []
+
+    def _non_200_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/v1/agent/resolve":
+            seen_agent_auth.append(req.headers.get("authorization", ""))
+            return httpx.Response(503, json={"detail": "busy"})
+        return httpx.Response(429, json={"detail": "rate_limited"})
+
+    non_200_transport = httpx.MockTransport(_non_200_handler)
+    with patch(
+        "orderpulse.evaluation.load_test.httpx.AsyncClient",
+        side_effect=lambda *a, **kw: orig_client(**{**kw, "transport": non_200_transport}),
+    ):
+        non_200_summary = await run_load_test(
+            n_risk_requests=3, n_agent_requests=2, concurrency=2, settings=cfg
+        )
+        assert int(str(non_200_summary["risk_errors"])) == 103
+        assert int(str(non_200_summary["agent_errors"])) == 2
+        assert non_200_summary["risk_p50_ms"] == 0.0
+        assert non_200_summary["agent_p95_ms"] == 0.0
+        assert seen_agent_auth == [f"Bearer {cfg.api_auth_token}"] * 2
+
 
 def test_ollama_auto_discovery_and_ops_snapshot_and_dashboard(tmp_path: Path) -> None:
     """Verify Ollama model probe/selection, Ops snapshot helpers, and headless Streamlit AppTest."""
@@ -344,6 +372,10 @@ def test_ollama_auto_discovery_and_ops_snapshot_and_dashboard(tmp_path: Path) ->
         assert isinstance(
             _select_llm_client(Settings(llm_provider="ollama")), DeterministicOfflineLLMClient
         )
+
+    null_models_resp = httpx.Response(200, json={"models": None}, request=req)
+    with patch("orderpulse.api.deps.httpx.get", return_value=null_models_resp):
+        assert _probe_ollama_model("http://localhost:11434/v1", "llama3.1:8b") is None
 
     empty_zones = compute_zone_risk_summary(pd.DataFrame())
     assert empty_zones.empty
@@ -389,3 +421,81 @@ def test_ollama_auto_discovery_and_ops_snapshot_and_dashboard(tmp_path: Path) ->
     dashboard_file = Path(__file__).resolve().parent.parent / "dashboard" / "app.py"
     at = AppTest.from_file(str(dashboard_file)).run(timeout=20)
     assert not at.exception
+
+
+def test_deps_promoted_default_and_note_cache_alignment(tmp_path: Path) -> None:
+    """Verify misaligned note embeddings are ignored and promoted.json governs empty model_version."""
+    import pandas as pd
+
+    processed_dir = tmp_path / "processed"
+    processed_dir.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(
+        {
+            "order_id": ["O-1", "O-2"],
+            "kitchen_note": ["note one", "note two"],
+        }
+    ).to_parquet(processed_dir / "features.parquet", index=False)
+
+    # Misaligned order_id order must invalidate cache cleanly
+    emb_cols = {f"emb_{i}": [0.1, 0.2] for i in range(384)}
+    pd.DataFrame({"order_id": ["O-2", "O-1"], **emb_cols}).to_parquet(
+        processed_dir / "kitchen_note_embeddings.parquet", index=False
+    )
+    assert _build_note_cache(processed_dir) == {}
+
+    # Valid alignment populates cache
+    pd.DataFrame({"order_id": ["O-1", "O-2"], **emb_cols}).to_parquet(
+        processed_dir / "kitchen_note_embeddings.parquet", index=False
+    )
+    cache = _build_note_cache(processed_dir)
+    assert set(cache.keys()) == {"note one", "note two"}
+
+    # Promoted version v2 overrides empty cfg.model_version
+    csv_path = generate_dev_orders_csv(tmp_path / "orders_base.csv", n_rows=320, seed=7)
+    cleaned = load_raw_orders(csv_path)
+    enriched = build_enriched_tables(cleaned, seed=7)
+    features = build_feature_table(
+        enriched.orders,
+        enriched.restaurants,
+        enriched.prep_logs,
+        enriched.rider_pings,
+        enriched.support_tickets,
+    )
+    features["split"] = time_based_split(features)
+    train_df = features.loc[features["split"] == "train"].reset_index(drop=True)
+    pipeline = FeaturePipeline().fit(train_df)
+    features.to_parquet(processed_dir / "features.parquet", index=False)
+
+    arch = ModelArchConfig(
+        vocab_sizes={c: len(pipeline.cat_vocabs[c]) for c in CATEGORICAL_FEATURE_COLS}
+    )
+    model = OrderPulseNet(arch)
+    reg = ModelRegistry(tmp_path / "models")
+    reg.save("v1", model, arch, {"mae": 3.0}, {"temperature": 1.0, "tau_star": 0.5}, pipeline)
+    reg.save("v2", model, arch, {"mae": 2.5}, {"temperature": 1.0, "tau_star": 0.5}, pipeline)
+    reg.promote("v2")
+
+    class _StubEmbedder:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            self._model = None
+
+        def encode(self, texts: list[str]) -> np.ndarray:
+            vecs = np.ones((len(texts), 384), dtype=np.float32)
+            return vecs / np.linalg.norm(vecs, axis=1, keepdims=True)
+
+    cfg = Settings(
+        processed_dir=processed_dir,
+        models_dir=tmp_path / "models",
+        index_dir=tmp_path / "index",
+        policies_dir=_POLICIES_DIR,
+        artifacts_dir=tmp_path / "artifacts",
+        eval_sets_dir=tmp_path / "eval_sets",
+        reports_dir=tmp_path / "reports",
+        model_version="",
+    )
+    with (
+        patch("orderpulse.api.deps.PolicyEmbedder", _StubEmbedder),
+        patch("orderpulse.rag.retriever.PolicyEmbedder", _StubEmbedder),
+    ):
+        container = create_app_container(settings=cfg)
+        assert container.predictor.bundle.version == "v2"

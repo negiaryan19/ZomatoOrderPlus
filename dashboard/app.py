@@ -74,7 +74,8 @@ def main() -> None:
     k1, k2, k3, k4 = st.columns(4)
     k1.metric("Delay MAE", f"{m_metrics.get('mae', 'N/A')} min")
     k2.metric("RAG Recall@3", f"{rag_rep.get('best_recall_at_3', 'N/A')}")
-    k3.metric("Refund Leakage", f"₹{agent_rep.get('refund_leakage_inr', 0)}")
+    leakage_val = agent_rep.get("refund_leakage_inr")
+    k3.metric("Refund Leakage", f"₹{leakage_val}" if leakage_val is not None else "N/A")
     k4.metric("North Star Savings", f"{agent_rep.get('north_star_reduction_pct', 'N/A')}%")
 
     tab_map, tab_risk, tab_agent, tab_ledger = st.tabs(
@@ -111,7 +112,9 @@ def main() -> None:
             c1, c2, c3 = st.columns(3)
             order_id = c1.text_input("Order ID", value="ZMT-BLR-20260615-000001")
             distance_km = c2.slider("Distance (km)", 0.5, 25.0, 5.4)
-            weather = c3.selectbox("Weather", ["Stormy", "Sunny", "Cloudy", "Fog", "Windy"])
+            weather = c3.selectbox(
+                "Weather", ["Stormy", "Sunny", "Cloudy", "Fog", "Windy", "Sandstorms"]
+            )
             traffic = c1.selectbox("Traffic Density", ["Jam", "High", "Medium", "Low"])
             is_festival = c2.checkbox("Festival Peak", value=True)
             note = c3.text_input(
@@ -159,8 +162,12 @@ def main() -> None:
         cust_id = a_col2.text_input("Customer ID", value="CUS-00000001")
         if st.button("Run Guarded Resolution Agent"):
             try:
+                headers = {"X-Customer-Id": cust_id}
+                if cfg.api_auth_token:
+                    headers["Authorization"] = f"Bearer {cfg.api_auth_token}"
                 resp = httpx.post(
                     f"{api_base}/v1/agent/resolve",
+                    headers=headers,
                     json={
                         "order_id": agent_oid,
                         "customer_id": cust_id,
@@ -171,6 +178,21 @@ def main() -> None:
                 )
                 resp.raise_for_status()
                 st.json(resp.json())
+            except Exception as exc:
+                st.error(f"Start the API first (`make serve`): {exc}")
+
+        st.divider()
+        st.subheader("Policy RAG Explorer (`POST /v1/policy/search`)")
+        pol_q = st.text_input("Search Policy SOPs (English or Hinglish)", value="khana thanda late")
+        if st.button("Search Policy Clauses"):
+            try:
+                p_resp = httpx.post(
+                    f"{api_base}/v1/policy/search",
+                    json={"query": pol_q, "k": 5},
+                    timeout=5.0,
+                )
+                p_resp.raise_for_status()
+                st.dataframe(pd.DataFrame(p_resp.json().get("clauses", [])))
             except Exception as exc:
                 st.error(f"Start the API first (`make serve`): {exc}")
 

@@ -5,6 +5,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from orderpulse.core.schemas import PolicyChunk
+
 
 class RiskScoreRequest(BaseModel):
     """Request body for ``POST /v1/risk/score``."""
@@ -54,6 +56,7 @@ class AgentResolveRequest(BaseModel):
     customer_id: str = Field(pattern=r"^CUS-\d{8}$")
     channel: Literal["chat", "proactive", "voice", "email"] = "chat"
     message: str = Field(default="", max_length=2000)
+    idempotency_key: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 class AgentResolveResponse(BaseModel):
@@ -80,3 +83,49 @@ class HealthResponse(BaseModel):
     model_version: str
     policy_clauses: int
     uptime_s: float
+
+
+class ErrorResponse(BaseModel):
+    """Structured API error payload correlated with ``trace_id``."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    detail: str
+    trace_id: str
+
+
+class BatchRiskScoreRequest(BaseModel):
+    """Request body for ``POST /v1/risk/score/batch``."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    orders: list[RiskScoreRequest] = Field(min_length=1, max_length=64)
+
+
+class BatchRiskScoreResponse(BaseModel):
+    """Response body for ``POST /v1/risk/score/batch``."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    results: list[RiskScoreResponse]
+    latency_ms: float = Field(ge=0.0)
+
+
+class PolicySearchRequest(BaseModel):
+    """Request body for ``POST /v1/policy/search``."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    query: str = Field(min_length=1, max_length=300)
+    k: int = Field(default=5, ge=1, le=10)
+    section: Literal["refund", "delay", "cold_food", "gold", "fraud", "escalation"] | None = None
+    is_gold: bool = False
+
+
+class PolicySearchResponse(BaseModel):
+    """Response body for ``POST /v1/policy/search``."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    clauses: list[PolicyChunk]
+    latency_ms: float = Field(ge=0.0)
