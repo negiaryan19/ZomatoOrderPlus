@@ -448,10 +448,11 @@ def test_encode_texts_minilm_empty_and_dedup_fallback(
     assert encode_texts_minilm([]).shape == (0, TEXT_EMBEDDING_DIM)
 
     encoded_calls: list[list[str]] = []
+    init_kwargs: list[dict[str, object]] = []
 
     class _MockMiniLM:
         def __init__(self, model_name: str, **kwargs: object) -> None:
-            _ = model_name
+            init_kwargs.append({"model_name": model_name, **kwargs})
             if kwargs.get("local_files_only"):
                 raise OSError("not cached locally")
 
@@ -465,6 +466,9 @@ def test_encode_texts_minilm_empty_and_dedup_fallback(
 
     monkeypatch.setattr("sentence_transformers.SentenceTransformer", _MockMiniLM)
     mats = encode_texts_minilm(["delayed prep", "fresh order", "delayed prep"])
+    assert len(init_kwargs) == 2
+    assert init_kwargs[0].get("local_files_only") is True
+    assert "local_files_only" not in init_kwargs[1]
     assert mats.shape == (3, TEXT_EMBEDDING_DIM)
     assert encoded_calls == [["delayed prep", "fresh order"]]
     assert np.allclose(mats[0], mats[2])

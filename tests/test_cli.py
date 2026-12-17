@@ -49,8 +49,10 @@ def test_cli_dev_data_and_dispatch(tmp_path: Path) -> None:
             log_level=cfg.log_level.lower(),
         )
 
+    load_calls: list[dict[str, object]] = []
+
     async def _fake_load(**kwargs: object) -> dict[str, object]:
-        assert kwargs["concurrency"] == 8
+        load_calls.append(kwargs)
         return {"ok": True}
 
     with patch("orderpulse.evaluation.load_test.run_load_test", side_effect=_fake_load):
@@ -69,3 +71,11 @@ def test_cli_dev_data_and_dispatch(tmp_path: Path) -> None:
             )
             == 0
         )
+    assert len(load_calls) == 1
+    assert load_calls[0] == {
+        "base_url": "http://127.0.0.1:8000",
+        "n_risk_requests": 10,
+        "n_agent_requests": 5,
+        "concurrency": 8,
+        "settings": cfg,
+    }

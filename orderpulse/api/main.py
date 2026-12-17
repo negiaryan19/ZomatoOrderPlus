@@ -120,8 +120,7 @@ def _authorize_agent_caller(
     payload: AgentResolveRequest,
     ctx: AppContainer,
 ) -> None:
-    """Authenticate caller token and verify customer ownership before resolving order."""
-    expected_token = ctx.settings.api_auth_token.strip()
+    """Authenticate caller credentials and verify customer ownership before resolving order."""
     auth_header = request.headers.get("Authorization", "")
     api_key_header = request.headers.get("X-API-Key", "")
     supplied_token = ""
@@ -130,16 +129,46 @@ def _authorize_agent_caller(
     elif api_key_header:
         supplied_token = api_key_header.strip()
 
-    if expected_token and (
-        not supplied_token or not hmac.compare_digest(supplied_token, expected_token)
-    ):
+    bound_customer: str | None = None
+    for tok, cid in ctx.settings.api_customer_tokens.items():
+        if supplied_token and hmac.compare_digest(supplied_token, tok):
+            bound_customer = cid
+            break
+
+    expected_token = ctx.settings.api_auth_token.strip()
+    operator_auth = bool(
+        expected_token and supplied_token and hmac.compare_digest(supplied_token, expected_token)
+    )
+
+    if bound_customer is None and not operator_auth:
         raise HTTPException(status_code=401, detail="Missing or invalid authentication credentials")
 
     caller_customer = request.headers.get("X-Customer-Id", "").strip()
-    if not caller_customer or not hmac.compare_digest(caller_customer, payload.customer_id):
-        raise HTTPException(
-            status_code=403, detail="Authenticated principal does not match customer_id"
-        )
+    if bound_customer is not None:
+        if not hmac.compare_digest(bound_customer, payload.customer_id) or (
+            caller_customer and not hmac.compare_digest(caller_customer, bound_customer)
+        ):
+            raise HTTPException(
+                status_code=403, detail="Authenticated principal does not match customer_id"
+            )
+    else:
+        sig_header = request.headers.get("X-Customer-Signature", "").strip().lower()
+        expected_sig = hmac.new(
+            expected_token.encode("utf-8"),
+            payload.customer_id.encode("utf-8"),
+            "sha256",
+        ).hexdigest()
+        has_valid_sig = bool(sig_header and hmac.compare_digest(sig_header, expected_sig))
+        is_prod = ctx.settings.app_env.strip().lower() == "production"
+        if is_prod and not has_valid_sig:
+            raise HTTPException(
+                status_code=403,
+                detail="Production operator calls require a valid X-Customer-Signature or customer-scoped token",
+            )
+        if not caller_customer or not hmac.compare_digest(caller_customer, payload.customer_id):
+            raise HTTPException(
+                status_code=403, detail="Authenticated principal does not match customer_id"
+            )
 
     ok, reason = ctx.store.verify_order_ownership(payload.order_id, payload.customer_id)
     if not ok:
@@ -197,8 +226,11 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
             return response
         finally:
             if path.startswith("/v1/"):
-                _REQ_LATENCY.labels(endpoint=path).observe(time.perf_counter() - t0)
-                _REQ_COUNTER.labels(endpoint=path, status=status_code).inc()
+                route = request.scope.get("route")
+                route_path = getattr(route, "path", None)
+                endpoint_label = route_path if isinstance(route_path, str) else "unmatched"
+                _REQ_LATENCY.labels(endpoint=endpoint_label).observe(time.perf_counter() - t0)
+                _REQ_COUNTER.labels(endpoint=endpoint_label, status=status_code).inc()
 
     @application.exception_handler(Exception)
     async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:

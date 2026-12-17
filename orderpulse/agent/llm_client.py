@@ -232,15 +232,23 @@ class DeterministicOfflineLLMClient:
                 cites = [c for c in clause_ids if c.startswith(("CX-PRO", "CX-DEL"))][
                     :2
                 ] or clause_ids[:2]
+                if actual_delay > 5:
+                    in_transit_msg = (
+                        "Your order is currently in transit with a slight delay; our partner is on the way and we are monitoring it live."
+                        if lang == "en"
+                        else "Aapka order abhi delivery partner ke saath raste mein hai aur thodi delay ho rahi hai; hum live track kar rahe hain."
+                    )
+                else:
+                    in_transit_msg = (
+                        "Your order is currently in transit with our delivery partner and tracking normally."
+                        if lang == "en"
+                        else "Aapka order abhi delivery partner ke saath raste mein hai aur time par track ho raha hai."
+                    )
                 decision = {
                     "action": "NOTIFY",
                     "credit_inr": 0,
                     "policy_clauses": cites,
-                    "customer_message": (
-                        "Your order is currently in transit with our delivery partner and tracking normally."
-                        if lang == "en"
-                        else "Aapka order abhi delivery partner ke saath raste mein hai aur time par track ho raha hai."
-                    ),
+                    "customer_message": in_transit_msg,
                     "language": lang,
                     "reasoning_summary": "Order still in transit (CX-PRO-1.1); no premature cash credit.",
                 }

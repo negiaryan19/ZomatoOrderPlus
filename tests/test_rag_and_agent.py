@@ -3,6 +3,7 @@
 import datetime
 import re
 from pathlib import Path
+from unittest.mock import AsyncMock, patch
 
 import numpy as np
 import pandas as pd
@@ -353,7 +354,6 @@ async def test_langgraph_agent_normal_injection_and_fallback(tmp_path: Path) -> 
 
 def test_guardrails_regression_caps_suffix_early_and_ledger(tmp_path: Path) -> None:
     """Verify sub-150 cap preservation, suffix regex, retrieved allowlist, early guard, small basket, and atomic ledger."""
-    from unittest.mock import patch
 
     strict_chunks = [
         PolicyChunk(
@@ -561,7 +561,6 @@ async def test_agent_audit_failure_still_returns_committed_credit_and_idempotent
     tmp_path: Path,
 ) -> None:
     """Audit append failure must return committed credit result, and identical trace_id replay must not double-credit."""
-    from unittest.mock import patch
 
     retriever = HybridRetriever(
         index_dir=tmp_path / "index",
@@ -703,7 +702,6 @@ async def test_security_idor_unknown_order_ledger_repair_and_guardrail_edges(
     tmp_path: Path,
 ) -> None:
     """Verify IDOR blocking, unknown-order rejection, retry idempotency, ledger repair, and guardrails."""
-    from unittest.mock import AsyncMock, patch
 
     retriever = HybridRetriever(
         index_dir=tmp_path / "sec_index",
@@ -778,6 +776,48 @@ async def test_security_idor_unknown_order_ledger_repair_and_guardrail_edges(
     assert len(store.credit_ledger) == 1
     assert store.get_timeline("ZMT-BLR-20260615-000012").confirmed_delivered is False
 
+    # PENDING record without actual_delivery_min or delivered_at must NOT confirm delivery via 30m default
+    pending_store = OrderStore(
+        features_df=pd.DataFrame(
+            [
+                {
+                    "order_id": "ZMT-BLR-20260615-000099",
+                    "customer_id": "CUS-00000099",
+                    "order_status": "PENDING",
+                    "actual_delivery_min": np.nan,
+                    "delay_min": 0,
+                }
+            ]
+        )
+    )
+    assert pending_store.get_timeline("ZMT-BLR-20260615-000099").confirmed_delivered is False
+
+    # Cancelled order with cold-food complaint must NOT receive credit even when retrieval succeeds
+    cold_chunk = PolicyChunk(
+        clause_id="CX-COLD-1.3", section="cold", text="cap 75", max_credit_inr=75.0, score=0.95
+    )
+    blocked_cancelled, cancel_flags = apply_guardrails(
+        decision=ResolutionDecision(
+            action="ISSUE_CREDIT",
+            credit_inr=75,
+            policy_clauses=["CX-COLD-1.3"],
+            customer_message="Crediting ₹75 for cold food.",
+            language="en",
+            reasoning_summary="cold food",
+        ),
+        order_value_inr=500.0,
+        is_gold_member=False,
+        refund_count_30d=0.0,
+        clauses=[cold_chunk],
+        known_clause_ids={"CX-COLD-1.3"},
+        customer_message="my food arrived cold",
+        delay_min=0,
+        in_transit=False,
+        confirmed_delivered=False,
+    )
+    assert blocked_cancelled.action == "ESCALATE" and blocked_cancelled.credit_inr == 0
+    assert "undelivered_order_credit_blocked" in cancel_flags
+
     toolkit = AgentToolkit(predictor=_StubPredictor(), retriever=retriever, store=store)
     # Nonexistent order_id must write ZERO ledger entries (CWE-20)
     ghost_res = await toolkit.execute_resolution_action(
@@ -834,6 +874,25 @@ async def test_security_idor_unknown_order_ledger_repair_and_guardrail_edges(
         idempotency_key="retry_key_1",
     )
     assert second_retry["action_result"]["ledger_id"] == first["action_result"]["ledger_id"]
+    # Same-key retry during a retrieval outage must replay exact committed result
+    with patch.object(
+        toolkit, "search_zomato_policy_rag", new=AsyncMock(side_effect=RuntimeError("rag down"))
+    ):
+        replay_during_outage = await graph.resolve(
+            order_id="ZMT-BLR-20260615-000011",
+            customer_id="CUS-00000011",
+            channel="chat",
+            message="Order arrived 25 min late and food was cold",
+            trace_id="tr_attempt_outage",
+            idempotency_key="retry_key_1",
+        )
+    assert replay_during_outage["decision"]["action"] == "ISSUE_CREDIT"
+    assert replay_during_outage["action_result"]["ledger_id"] == first["action_result"]["ledger_id"]
+    assert (
+        replay_during_outage["action_result"]["final_credit_inr"]
+        == first["action_result"]["final_credit_inr"]
+    )
+    assert "idempotent_operation_replayed" in replay_during_outage["guardrail_flags"]
     # Different request on already-credited order must not double-credit
     dup_req = await graph.resolve(
         order_id="ZMT-BLR-20260615-000011",
@@ -850,7 +909,17 @@ async def test_security_idor_unknown_order_ledger_repair_and_guardrail_edges(
     restarted = OrderStore(features_df=features_df, ledger_path=ledger_path)
     assert len(restarted.credit_ledger) == 2
 
-    # Retrieval failure inside _node_retrieve reaches empty_policy_retrieval_fallback cleanly
+    # Retrieval failure AND successful retrieval on cancelled order must both avoid credit
+    cancel_live_res = await graph.resolve(
+        order_id="ZMT-BLR-20260615-000012",
+        customer_id="CUS-00000012",
+        channel="chat",
+        message="My food was cold and late",
+        idempotency_key="cancel-live-1",
+    )
+    assert cancel_live_res["action_result"]["final_credit_inr"] == 0
+    assert cancel_live_res["decision"]["action"] == "ESCALATE"
+
     with patch.object(
         toolkit, "search_zomato_policy_rag", new=AsyncMock(side_effect=RuntimeError("rag down"))
     ):
@@ -859,9 +928,60 @@ async def test_security_idor_unknown_order_ledger_repair_and_guardrail_edges(
             customer_id="CUS-00000012",
             channel="chat",
             message="My order was cancelled and late",
+            idempotency_key="cancel-rag-err-1",
         )
     assert rag_err_res["fallback_used"] is True
-    assert "empty_policy_retrieval_escalation" in rag_err_res["guardrail_flags"]
+    assert rag_err_res["decision"]["action"] == "ESCALATE"
+    assert rag_err_res["action_result"]["final_credit_inr"] == 0
+    assert "empty_policy_retrieval_fallback" in rag_err_res["guardrail_flags"]
+
+    # Delivered late order under retrieval outage hits fallback -> empty_policy_retrieval_escalation
+    delivered_store = OrderStore(
+        features_df=pd.DataFrame(
+            [
+                {
+                    "order_id": "ZMT-BLR-20260615-000013",
+                    "customer_id": "CUS-00000013",
+                    "restaurant_id": "RST-BLR-0001",
+                    "zone_id": "BLR-ZONE-01",
+                    "order_placed_at": datetime.datetime.now(datetime.UTC),
+                    "distance_km": 4.2,
+                    "order_value_inr": 600.0,
+                    "promised_eta_min": 30,
+                    "actual_delivery_min": 58,
+                    "delay_min": 28,
+                    "refund_count_30d": 0.0,
+                    "zone_density_60m": 3.0,
+                    "kitchen_note": "",
+                }
+            ]
+        )
+    )
+    deliv_toolkit = AgentToolkit(
+        predictor=_StubPredictor(), retriever=retriever, store=delivered_store
+    )
+    deliv_graph = ResolutionAgentGraph(
+        toolkit=deliv_toolkit,
+        llm_client=DeterministicOfflineLLMClient(),
+        injection_guard=InjectionGuard(embedder=_FakeEmbedder()),  # type: ignore[arg-type]
+        known_clause_ids=retriever.known_clause_ids,
+        audit_log_path=tmp_path / "sec_audit_deliv.jsonl",
+    )
+    with patch.object(
+        deliv_toolkit,
+        "search_zomato_policy_rag",
+        new=AsyncMock(side_effect=RuntimeError("rag down")),
+    ):
+        deliv_rag_err = await deliv_graph.resolve(
+            order_id="ZMT-BLR-20260615-000013",
+            customer_id="CUS-00000013",
+            channel="chat",
+            message="My order was very late",
+        )
+    assert deliv_rag_err["fallback_used"] is True
+    assert deliv_rag_err["decision"]["action"] == "ESCALATE"
+    assert deliv_rag_err["action_result"]["final_credit_inr"] == 0
+    assert "empty_policy_retrieval_escalation" in deliv_rag_err["guardrail_flags"]
 
     # Guardrail edge checks: clause cherry-picking, non-credit citation, negation across sentences, wrong_order fallback, in_transit credit block
     strict_chunk = PolicyChunk(
@@ -958,6 +1078,25 @@ async def test_security_idor_unknown_order_ledger_repair_and_guardrail_edges(
         known_clause_ids={"GOLD-1.4"},
     )
     assert over_500.action == "ESCALATE" and over_500.policy_clauses == ["ESC-1.2"]
+
+    over_500_float = parse_and_validate_decision(
+        '{"action":"ISSUE_CREDIT","credit_inr":600.0,"policy_clauses":["GOLD-1.4"],"customer_message":"Credited 600 rupees to wallet.","language":"en","reasoning_summary":"test"}',
+        known_clause_ids={"GOLD-1.4"},
+    )
+    assert over_500_float.action == "ESCALATE" and over_500_float.policy_clauses == ["ESC-1.2"]
+
+    # Overdue in-transit order with low breach prob must not falsely say "tracking normally"
+    offline = DeterministicOfflineLLMClient()
+    in_transit_overdue = await offline.complete(
+        messages=[
+            Message(
+                role="user",
+                content='<tool_context>\n{"in_transit": true, "timeline": {"delay_min": 18, "in_transit": true}, "risk_prediction": {"sla_breach_probability": 0.2, "predicted_delay_min": 12.0}, "retrieved_clauses": [{"clause_id": "CX-PRO-1.1"}]}\n</tool_context>\n<customer_message>where is my order</customer_message>',
+            )
+        ],
+        tools=[],
+    )
+    assert "tracking normally" not in (in_transit_overdue.content or "").lower()
 
 
 def test_policy_embedder_local_fallback_and_l2_normalize_edges(

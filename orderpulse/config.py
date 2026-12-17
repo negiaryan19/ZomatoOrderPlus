@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -70,9 +70,23 @@ class Settings(BaseSettings):
     agent_timeout_seconds: float = 2.5
     api_rate_limit_per_min: int = 60
     api_auth_token: str = "orderpulse-local-dev-token"
+    api_customer_tokens: dict[str, str] = Field(default_factory=dict)
+    trusted_api_base: str = "http://127.0.0.1:8000"
     allow_synthetic_orders: bool = False
     app_env: str = "development"
     log_level: str = "INFO"
+
+    @model_validator(mode="after")
+    def _validate_production_security(self) -> "Settings":
+        """Reject empty or published development credentials when running in production."""
+        if self.app_env.strip().lower() == "production":
+            tok = self.api_auth_token.strip()
+            has_prod_token = bool(tok) and tok != "orderpulse-local-dev-token"
+            if not has_prod_token and not self.api_customer_tokens:
+                raise ValueError(
+                    "Production mode requires a non-default api_auth_token or api_customer_tokens."
+                )
+        return self
 
     def resolve_path(self, path: Path) -> Path:
         """Resolve a potentially relative path against ``project_root``.

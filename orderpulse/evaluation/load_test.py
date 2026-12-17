@@ -106,6 +106,14 @@ async def _fire_agent_requests(
         "Authorization": f"Bearer {api_auth_token}",
         "X-Customer-Id": customer_id,
     }
+    import hashlib
+    import hmac
+
+    headers["X-Customer-Signature"] = hmac.new(
+        api_auth_token.encode("utf-8"),
+        customer_id.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
     return await _fire_requests(
         client,
         url,
@@ -126,6 +134,18 @@ async def run_load_test(
     """Execute 50-concurrent-user load test against running FastAPI service."""
     cfg = settings or get_settings()
     configure_logging(cfg.log_level)
+
+    from urllib.parse import urlparse
+
+    parsed_base = urlparse(base_url)
+    if parsed_base.scheme != "https" and parsed_base.hostname not in {
+        "127.0.0.1",
+        "localhost",
+        "::1",
+    }:
+        raise ValueError(
+            "Refusing to transmit bearer credentials over plaintext HTTP to non-loopback host; use HTTPS."
+        )
 
     async with httpx.AsyncClient(base_url=base_url, timeout=15.0) as client:
         # 1. Batch=1 sequential latency check (PRD /v1/risk/score P95 < 40 ms)

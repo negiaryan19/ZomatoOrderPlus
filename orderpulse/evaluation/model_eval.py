@@ -1,7 +1,6 @@
 """Model offline evaluation, PSI drift check, Week 2 plots, and Week 2 report writer."""
 
 import json
-import pickle
 from pathlib import Path
 
 import matplotlib
@@ -22,7 +21,6 @@ from torch.utils.data import DataLoader
 
 from orderpulse.config import Settings, get_settings
 from orderpulse.core.logging import configure_logging, get_logger
-from orderpulse.features.pipeline import FeaturePipeline
 from orderpulse.models.calibration import (
     calibrate_logits,
     conformal_interval_coverage,
@@ -121,8 +119,6 @@ def run_model_evaluation(settings: Settings | None = None) -> dict[str, object]:
     fig_dir.mkdir(parents=True, exist_ok=True)
 
     features = pd.read_parquet(processed_dir / "features.parquet")
-    with (processed_dir / "feature_pipeline.pkl").open("rb") as fh:
-        pipeline: FeaturePipeline = pickle.load(fh)
     text_embs = precompute_kitchen_note_embeddings(
         features,
         cache_path=processed_dir / "kitchen_note_embeddings.parquet",
@@ -133,7 +129,7 @@ def run_model_evaluation(settings: Settings | None = None) -> dict[str, object]:
     train_df = features.loc[features["split"] == "train"].reset_index(drop=True)
     test_mask = (features["split"] == "test").to_numpy()
     test_df = features.loc[test_mask].reset_index(drop=True)
-    test_ds = OrderDataset(test_df, pipeline, text_embs[test_mask])
+    test_ds = OrderDataset(test_df, bundle.pipeline, text_embs[test_mask])
     test_loader: DataLoader[OrderBatch] = DataLoader(
         test_ds,
         batch_size=1024,

@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import math
 import re
 import threading
 from collections import OrderedDict
@@ -287,6 +288,7 @@ def apply_guardrails(
     delay_min: int | None = None,
     in_transit: bool = False,
     prior_order_credit_inr: int = 0,
+    confirmed_delivered: bool = True,
 ) -> tuple[ResolutionDecision, list[str]]:
     """Apply deterministic refund ceiling, repeat-abuse escalation, and output grounding guards.
 
@@ -301,6 +303,7 @@ def apply_guardrails(
         delay_min: Observed delivery delay in minutes (``None`` when unknown).
         in_transit: Whether the order is still in transit.
         prior_order_credit_inr: Credit already disbursed to this order in ledger.
+        confirmed_delivered: Whether order lifecycle confirms completed delivery.
 
     Returns:
         Tuple of ``(guarded_decision, guardrail_flags)``.
@@ -490,6 +493,24 @@ def apply_guardrails(
             flags,
         )
 
+    if not confirmed_delivered:
+        flags.append("undelivered_order_credit_blocked")
+        return (
+            ResolutionDecision(
+                action="ESCALATE",
+                credit_inr=0,
+                policy_clauses=["ESC-1.3"],
+                customer_message=(
+                    "Our records do not confirm delivery for this order, so I have escalated it to a support specialist for review."
+                    if decision.language == "en"
+                    else "Hamare record ke hisaab se yeh order delivered confirm nahi hai, isliye maine review ke liye support specialist ko escalate kar diya hai."
+                ),
+                language=decision.language,
+                reasoning_summary="Deterministic guard blocked credit because delivery was not confirmed.",
+            ),
+            flags,
+        )
+
     if (
         delay_min is not None
         and not in_transit
@@ -590,11 +611,12 @@ def parse_and_validate_decision(
     except json.JSONDecodeError as exc:
         raise ValueError(f"Schema validation failed: {exc}") from exc
 
+    raw_credit = raw_obj.get("credit_inr") if isinstance(raw_obj, dict) else None
     if (
-        isinstance(raw_obj, dict)
-        and isinstance(raw_obj.get("credit_inr"), int)
-        and not isinstance(raw_obj.get("credit_inr"), bool)
-        and int(raw_obj["credit_inr"]) > 500
+        isinstance(raw_credit, int | float)
+        and not isinstance(raw_credit, bool)
+        and math.isfinite(float(raw_credit))
+        and float(raw_credit) > 500.0
     ):
         lang = "hinglish" if raw_obj.get("language") == "hinglish" else "en"
         return ResolutionDecision(
@@ -632,6 +654,7 @@ def deterministic_fallback(
     zone_density_60m: float = 0.0,
     in_transit: bool = False,
     retrieved_clauses: Sequence[PolicyChunk] | None = None,
+    confirmed_delivered: bool = True,
 ) -> ResolutionDecision:
     """Rule-based fallback invoked on LLM timeout, repeated invalid JSON, or provider outage."""
     lang: str = detect_language(customer_message)
@@ -693,8 +716,10 @@ def deterministic_fallback(
         )
 
     threshold_min = 10.0 if is_gold_member else 15.0
-    if effective_delay > threshold_min and (
-        sla_breach_probability >= 0.60 or delay_min > threshold_min
+    if (
+        confirmed_delivered
+        and effective_delay > threshold_min
+        and (sla_breach_probability >= 0.60 or delay_min > threshold_min)
     ):
         tier_cap = 250 if is_gold_member else 150
         max_allowed = min(tier_cap, max(0, int(0.5 * order_value_inr)))

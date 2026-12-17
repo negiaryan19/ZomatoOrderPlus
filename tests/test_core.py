@@ -143,8 +143,8 @@ async def test_ttl_cache_instance_isolation_kwarg_normalization_and_4xx_no_retry
     b1 = _Box("one")
     b2 = _Box("two")
     r1 = await b1.fetch("cold")
-    r1_kw = await b1.fetch(q="cold")
     r1.append("mutated")
+    r1_kw = await b1.fetch(q="cold")
     assert r1_kw == ["one:cold"]
     assert b1.calls == 1
     assert await b2.fetch("cold") == ["two:cold"]

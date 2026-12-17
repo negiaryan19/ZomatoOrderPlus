@@ -43,6 +43,7 @@ from orderpulse.features.pipeline import (
     build_feature_table,
     time_based_split,
 )
+from orderpulse.models.dataset import _compute_notes_fingerprint
 from orderpulse.models.network import ModelArchConfig, OrderPulseNet
 from orderpulse.models.registry import ModelRegistry
 from orderpulse.models.trainer import _train_tabular_baselines
@@ -298,7 +299,9 @@ async def test_rag_eval_load_test_and_container_init(sample_raw_csv: Path, tmp_p
         patch("orderpulse.api.deps.PolicyEmbedder", _StubEmbedder),
         patch("orderpulse.rag.retriever.PolicyEmbedder", _StubEmbedder),
     ):
-        container = create_app_container(settings=cfg)
+        container = create_app_container(
+            settings=cfg, llm_client_override=DeterministicOfflineLLMClient()
+        )
         assert container.predictor.bundle.version == "v1"
         rag_summary = run_rag_evaluation(settings=cfg)
         assert rag_summary["n_queries"] == 60
@@ -354,6 +357,15 @@ async def test_rag_eval_load_test_and_container_init(sample_raw_csv: Path, tmp_p
         assert non_200_summary["risk_p50_ms"] == 0.0
         assert non_200_summary["agent_p95_ms"] == 0.0
         assert seen_agent_auth == [f"Bearer {cfg.api_auth_token}"] * 2
+
+    with pytest.raises(ValueError, match="Refusing to transmit bearer credentials"):
+        await run_load_test(
+            base_url="http://remote.example.com:8000",
+            n_risk_requests=1,
+            n_agent_requests=1,
+            concurrency=1,
+            settings=cfg,
+        )
 
 
 def test_ollama_auto_discovery_and_ops_snapshot_and_dashboard(tmp_path: Path) -> None:
@@ -440,19 +452,27 @@ def test_deps_promoted_default_and_note_cache_alignment(tmp_path: Path) -> None:
         }
     ).to_parquet(processed_dir / "features.parquet", index=False)
 
-    # Misaligned order_id order must invalidate cache cleanly
+    # Misaligned order_id order and missing/stale notes_fingerprint must invalidate cache cleanly
     emb_cols = {f"emb_{i}": [0.1, 0.2] for i in range(384)}
     pd.DataFrame({"order_id": ["O-2", "O-1"], **emb_cols}).to_parquet(
         processed_dir / "kitchen_note_embeddings.parquet", index=False
     )
     assert _build_note_cache(processed_dir) == {}
 
-    # Valid alignment populates cache
-    pd.DataFrame({"order_id": ["O-1", "O-2"], **emb_cols}).to_parquet(
-        processed_dir / "kitchen_note_embeddings.parquet", index=False
-    )
+    default_emb_model = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+    expected_fp = _compute_notes_fingerprint(["note one", "note two"], model_name=default_emb_model)
+    pd.DataFrame(
+        {"order_id": ["O-1", "O-2"], "notes_fingerprint": [expected_fp, expected_fp], **emb_cols}
+    ).to_parquet(processed_dir / "kitchen_note_embeddings.parquet", index=False)
     cache = _build_note_cache(processed_dir)
     assert set(cache.keys()) == {"note one", "note two"}
+    assert _build_note_cache(processed_dir, model_name="different-model") == {}
+
+    # Mutating a note while preserving order_id order invalidates the cache via fingerprint
+    pd.DataFrame({"order_id": ["O-1", "O-2"], "kitchen_note": ["note one", "CHANGED"]}).to_parquet(
+        processed_dir / "features.parquet", index=False
+    )
+    assert _build_note_cache(processed_dir) == {}
 
     # Promoted version v2 overrides empty cfg.model_version
     csv_path = generate_dev_orders_csv(tmp_path / "orders_base.csv", n_rows=320, seed=7)
@@ -501,7 +521,9 @@ def test_deps_promoted_default_and_note_cache_alignment(tmp_path: Path) -> None:
         patch("orderpulse.api.deps.PolicyEmbedder", _StubEmbedder),
         patch("orderpulse.rag.retriever.PolicyEmbedder", _StubEmbedder),
     ):
-        container = create_app_container(settings=cfg)
+        container = create_app_container(
+            settings=cfg, llm_client_override=DeterministicOfflineLLMClient()
+        )
         assert container.predictor.bundle.version == "v2"
 
 
@@ -634,12 +656,21 @@ def test_model_and_agent_evaluations_and_dashboard_actions(
     monkeypatch.setenv("REPORTS_DIR", str(reports_dir))
     monkeypatch.setenv("API_AUTH_TOKEN", "test-dash-token")
 
+    hit_routes: list[tuple[str, str]] = []
+    seen_auth_headers: list[tuple[str, str | None]] = []
+
     def _mock_get(url: str, **kwargs: object) -> httpx.Response:
         _ = kwargs
+        hit_routes.append(("GET", url))
+        if not url.endswith("/v1/health"):
+            raise AssertionError(f"Unexpected GET URL: {url}")
         return httpx.Response(200, json={"status": "ok"}, request=httpx.Request("GET", url))
 
     def _mock_post(url: str, **kwargs: object) -> httpx.Response:
-        _ = kwargs
+        hit_routes.append(("POST", url))
+        hdrs = kwargs.get("headers")
+        auth_val = hdrs.get("Authorization") if isinstance(hdrs, dict) else None
+        seen_auth_headers.append((url, str(auth_val) if auth_val is not None else None))
         req = httpx.Request("POST", url)
         if url.endswith("/v1/risk/score"):
             return httpx.Response(
@@ -660,11 +691,13 @@ def test_model_and_agent_evaluations_and_dashboard_actions(
                 json={"decision": {"action": "ISSUE_CREDIT", "credit_inr": 75}},
                 request=req,
             )
-        return httpx.Response(
-            200,
-            json={"clauses": [{"clause_id": "CX-COLD-1.3", "score": 0.91}]},
-            request=req,
-        )
+        if url.endswith("/v1/policy/search"):
+            return httpx.Response(
+                200,
+                json={"clauses": [{"clause_id": "CX-COLD-1.3", "score": 0.91}]},
+                request=req,
+            )
+        raise AssertionError(f"Unexpected POST URL: {url}")
 
     dashboard_file = Path(__file__).resolve().parent.parent / "dashboard" / "app.py"
     with (
@@ -676,16 +709,37 @@ def test_model_and_agent_evaluations_and_dashboard_actions(
         if at.selectbox:
             cities_opts = list(at.selectbox[0].options)
             if len(cities_opts) > 1:
-                at.selectbox[0].select(cities_opts[1])
-        for btn in at.button:
-            if btn.label in {
-                "Check API Health",
-                "Score Order Risk",
-                "Run Guarded Resolution Agent",
-                "Search Policy Clauses",
-            }:
-                btn.click()
+                at.selectbox[0].select(cities_opts[1]).run(timeout=20)
+
+        for label, expected_suffix in (
+            ("Check API Health", "/v1/health"),
+            ("Score Order Risk", "/v1/risk/score"),
+            ("Run Guarded Resolution Agent", "/v1/agent/resolve"),
+            ("Search Policy Clauses", "/v1/policy/search"),
+        ):
+            matches = [b for b in at.button if b.label == label]
+            assert len(matches) == 1, f"Missing expected button {label}"
+            matches[0].click()
+            at.run(timeout=20)
+            assert not at.exception
+            assert any(u.endswith(expected_suffix) for _, u in hit_routes)
+            if label == "Check API Health":
+                assert len(at.sidebar.success) >= 1
+            elif label == "Score Order Risk":
+                assert len(at.success) >= 1
+            elif label == "Run Guarded Resolution Agent":
+                assert len(at.json) >= 1
+            elif label == "Search Policy Clauses":
+                assert len(at.dataframe) >= 1
+
+        # Changing sidebar URL to an untrusted remote server must block credential transmission
+        pre_count = len(seen_auth_headers)
+        url_inputs = [ti for ti in at.sidebar.text_input if ti.label == "OrderPulse API URL"]
+        assert len(url_inputs) == 1
+        url_inputs[0].set_value("https://evil-attacker.example.com")
+        agent_btn = next(b for b in at.button if b.label == "Run Guarded Resolution Agent")
+        agent_btn.click()
         at.run(timeout=20)
         assert not at.exception
-        assert len(at.success) >= 2
-        assert len(at.json) >= 1
+        assert len(seen_auth_headers) == pre_count
+        assert any("untrusted" in err.value.lower() for err in at.error)

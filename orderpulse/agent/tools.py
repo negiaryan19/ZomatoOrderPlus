@@ -172,6 +172,7 @@ class OrderStore:
         self.ledger_path = ledger_path
         self.credit_ledger: list[dict[str, object]] = []
         self._credit_ops: dict[str, ActionResult] = {}
+        self._committed_ops: dict[str, dict[str, object]] = {}
         self._order_credit_total: dict[str, int] = {}
         if ledger_path is not None and ledger_path.exists():
             for ledger_rec in _sanitize_jsonl_tail(ledger_path):
@@ -184,11 +185,7 @@ class OrderStore:
                     )
                 op_id = ledger_rec.get("operation_id")
                 if isinstance(op_id, str) and op_id:
-                    self._credit_ops[op_id] = ActionResult(
-                        status="EXECUTED",
-                        final_credit_inr=credit_amt,
-                        ledger_id=str(ledger_rec.get("ledger_id", "")),
-                    )
+                    self._index_committed_op(op_id, ledger_rec)
         self.escalations: list[dict[str, object]] = []
         self.notifications: list[dict[str, object]] = []
 
@@ -253,12 +250,18 @@ class OrderStore:
         if traffic_val not in {"Low", "Medium", "High", "Jam", "unknown"}:
             traffic_val = "unknown"
 
+        raw_placed = rec.get("order_placed_at")
+        placed_dt = (
+            datetime.now(UTC)
+            if raw_placed is None or bool(pd.isna(raw_placed))
+            else pd.Timestamp(str(raw_placed)).to_pydatetime()
+        )
         return OrderFeatures(
             order_id=order_id,
             restaurant_id=_clean_str(rec.get("restaurant_id"), "unknown"),
             zone_id=_clean_str(rec.get("zone_id"), "unknown"),
             rider_id=_clean_str(rec.get("rider_id"), "unknown"),
-            order_placed_at=pd.Timestamp(str(rec["order_placed_at"])).to_pydatetime(),
+            order_placed_at=placed_dt,
             distance_km=to_float(rec.get("distance_km"), 3.5),
             city=_clean_str(rec.get("city"), "Bengaluru"),
             city_type=cast(
@@ -330,7 +333,13 @@ class OrderStore:
             actual_raw = rec.get("actual_delivery_min")
             in_transit_val = actual_raw is None or bool(pd.isna(actual_raw))
 
-        actual_deliv = to_int(rec.get("actual_delivery_min"), 0 if in_transit_val else 30)
+        raw_actual_deliv = rec.get("actual_delivery_min")
+        has_recorded_deliv_min = (
+            raw_actual_deliv is not None
+            and not bool(pd.isna(raw_actual_deliv))
+            and to_int(raw_actual_deliv, 0) > 0
+        )
+        actual_deliv = to_int(raw_actual_deliv, 0 if in_transit_val else 30)
         delivered_at_present = (
             "delivered_at" in rec
             and rec.get("delivered_at") is not None
@@ -339,7 +348,7 @@ class OrderStore:
         confirmed_delivered = (
             not in_transit_val
             and status_upper not in _NON_DELIVERED_STATUSES
-            and (status_upper == "DELIVERED" or delivered_at_present or actual_deliv > 0)
+            and (status_upper == "DELIVERED" or delivered_at_present or has_recorded_deliv_min)
         )
 
         return OrderTimeline(
@@ -363,6 +372,41 @@ class OrderStore:
             confirmed_delivered=confirmed_delivered,
         )
 
+    def _index_committed_op(self, op_id: str, ledger_rec: dict[str, object]) -> None:
+        """Index committed decision and ActionResult for idempotent same-key replay."""
+        credit_amt = to_int(ledger_rec.get("credit_inr"), 0)
+        action_res = ActionResult(
+            status="EXECUTED",
+            final_credit_inr=credit_amt,
+            ledger_id=str(ledger_rec.get("ledger_id", "")),
+        )
+        self._credit_ops[op_id] = action_res
+        raw_clauses = ledger_rec.get("clauses")
+        clauses = (
+            [str(c) for c in raw_clauses]
+            if isinstance(raw_clauses, list) and raw_clauses
+            else ["CX-REF-2.3"]
+        )
+        lang_raw = str(ledger_rec.get("language", "en"))
+        lang = "hinglish" if lang_raw == "hinglish" else "en"
+        self._committed_ops[op_id] = {
+            "decision": {
+                "action": str(ledger_rec.get("action", "ISSUE_CREDIT")),
+                "credit_inr": credit_amt,
+                "policy_clauses": clauses,
+                "customer_message": str(
+                    ledger_rec.get("customer_message")
+                    or f"Wallet credit of ₹{credit_amt} has already been applied for this order."
+                ),
+                "language": lang,
+                "reasoning_summary": str(
+                    ledger_rec.get("reasoning_summary")
+                    or "Idempotent replay of committed wallet credit operation."
+                ),
+            },
+            "action_result": action_res.model_dump(),
+        }
+
     def record_ledger_entry(self, entry: dict[str, object]) -> None:
         """Repair any malformed ledger tail, append JSONL record, and update indices."""
         if self.ledger_path is not None:
@@ -378,15 +422,15 @@ class OrderStore:
             self._order_credit_total[oid] = self._order_credit_total.get(oid, 0) + credit_amt
         op_id = entry.get("operation_id")
         if isinstance(op_id, str) and op_id:
-            self._credit_ops[op_id] = ActionResult(
-                status="EXECUTED",
-                final_credit_inr=credit_amt,
-                ledger_id=str(entry.get("ledger_id", "")),
-            )
+            self._index_committed_op(op_id, entry)
 
     def get_committed_credit(self, operation_id: str) -> ActionResult | None:
         """Return prior committed ``ActionResult`` if ``operation_id`` already recorded a credit."""
         return self._credit_ops.get(operation_id)
+
+    def get_committed_operation(self, operation_id: str) -> dict[str, object] | None:
+        """Return stored decision + ``ActionResult`` payload for idempotent retry replay."""
+        return self._committed_ops.get(operation_id)
 
     def get_order_credit_total(self, order_id: str) -> int:
         """Return total INR credit already committed to ``order_id``."""
@@ -447,6 +491,13 @@ class IssueCredit:
             if existing is not None:
                 return existing
 
+        if (
+            order_id in self.store.features_by_id
+            and not self.store.get_timeline(order_id).confirmed_delivered
+        ):
+            _logger.warning("credit_rejected_unconfirmed_delivery", order_id=order_id)
+            return ActionResult(status="SKIPPED", final_credit_inr=0)
+
         if self.store.get_order_credit_total(order_id) > 0:
             _logger.warning("duplicate_order_credit_blocked", order_id=order_id)
             return ActionResult(status="SKIPPED", final_credit_inr=0)
@@ -458,6 +509,9 @@ class IssueCredit:
             "action": "ISSUE_CREDIT",
             "credit_inr": decision.credit_inr,
             "clauses": decision.policy_clauses,
+            "customer_message": decision.customer_message,
+            "language": decision.language,
+            "reasoning_summary": decision.reasoning_summary,
             "ts": datetime.now(UTC).isoformat(),
         }
         if operation_id is not None:

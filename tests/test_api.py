@@ -1,5 +1,8 @@
 """Integration tests for FastAPI endpoints, streaming, validation, and rate limiting."""
 
+import hashlib
+import hmac
+import json
 import re
 import time
 from pathlib import Path
@@ -8,6 +11,7 @@ import httpx
 import numpy as np
 import pandas as pd
 import pytest
+from pydantic import ValidationError
 
 from orderpulse.agent.graph import ResolutionAgentGraph
 from orderpulse.agent.guardrails import InjectionGuard
@@ -214,6 +218,13 @@ async def test_fastapi_endpoints_and_streaming(sample_raw_csv: Path, tmp_path: P
             )
             assert s_resp.status_code == 200
             assert '"type": "final"' in s_resp.text
+            final_events = [
+                json.loads(line[6:])
+                for line in s_resp.text.splitlines()
+                if line.startswith("data: ")
+            ]
+            assert final_events and final_events[-1]["type"] == "final"
+            assert final_events[-1]["credit_inr"] == a_data["credit_inr"]
             assert len(container.store.credit_ledger) == 1
 
 
@@ -371,3 +382,81 @@ async def test_api_auth_idor_unknown_order_and_500_trace_id(
             assert err_resp.status_code == 500
             assert err_resp.json()["trace_id"] == "tr_custom_500"
             assert err_resp.headers["X-Trace-ID"] == "tr_custom_500"
+
+
+@pytest.mark.asyncio
+async def test_production_auth_principal_binding_and_metrics_cardinality(
+    sample_raw_csv: Path, tmp_path: Path
+) -> None:
+    """Reject dev tokens in prod, bind customer tokens / HMAC signatures, and collapse unknown metric paths."""
+    with pytest.raises(ValidationError):
+        Settings(app_env="production")
+
+    container = _make_test_container(sample_raw_csv, tmp_path)
+    prod_secret = "prod-strong-secret-token-xyz"
+    prod_settings = container.settings.model_copy(
+        update={
+            "app_env": "production",
+            "api_auth_token": prod_secret,
+            "api_customer_tokens": {"cust-tok-7712": "CUS-77120934"},
+        }
+    )
+    container.settings = prod_settings
+    app = create_app(container=container)
+    valid_body = {
+        "order_id": "ZMT-BLR-20240712-884213",
+        "customer_id": "CUS-77120934",
+        "channel": "chat",
+        "message": "order delayed",
+    }
+
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # 1. Customer-scoped token binds identity even without X-Customer-Id and blocks impersonation
+            ok_cust = await client.post(
+                "/v1/agent/resolve",
+                headers={"Authorization": "Bearer cust-tok-7712"},
+                json=valid_body,
+            )
+            assert ok_cust.status_code == 200
+            impersonate = await client.post(
+                "/v1/agent/resolve",
+                headers={
+                    "Authorization": "Bearer cust-tok-7712",
+                    "X-Customer-Id": "CUS-99999999",
+                },
+                json={**valid_body, "customer_id": "CUS-99999999"},
+            )
+            assert impersonate.status_code == 403
+
+            # 2. In production, operator token without valid X-Customer-Signature is rejected (403)
+            unsigned_prod = await client.post(
+                "/v1/agent/resolve",
+                headers={
+                    "Authorization": f"Bearer {prod_secret}",
+                    "X-Customer-Id": "CUS-77120934",
+                },
+                json=valid_body,
+            )
+            assert unsigned_prod.status_code == 403
+
+            # 3. Signed operator call succeeds cleanly (200)
+            sig = hmac.new(prod_secret.encode("utf-8"), b"CUS-77120934", hashlib.sha256).hexdigest()
+            signed_prod = await client.post(
+                "/v1/agent/resolve",
+                headers={
+                    "Authorization": f"Bearer {prod_secret}",
+                    "X-Customer-Id": "CUS-77120934",
+                    "X-Customer-Signature": sig,
+                },
+                json=valid_body,
+            )
+            assert signed_prod.status_code == 200
+
+            # 4. Unmatched /v1/... routes must map to a single "unmatched" label rather than raw path
+            random_probe = "/v1/does-not-exist-unique-probe-9999"
+            assert (await client.get(random_probe)).status_code == 404
+            metrics_body = (await client.get("/metrics")).text
+            assert random_probe not in metrics_body
+            assert 'endpoint="unmatched"' in metrics_body

@@ -186,6 +186,7 @@ class ResolutionAgentGraph:
                 zone_density_60m=to_float(timeline.get("zone_density_60m"), 0.0),
                 in_transit=bool(timeline.get("in_transit", False)),
                 retrieved_clauses=[PolicyChunk.model_validate(c) for c in clauses_raw],
+                confirmed_delivered=bool(timeline.get("confirmed_delivered", True)),
             )
             return {
                 "decision": fb.model_dump(),
@@ -225,6 +226,7 @@ class ResolutionAgentGraph:
                 refund_count_30d=to_float(timeline.get("refund_count_30d"), 0.0),
                 zone_density_60m=to_float(timeline.get("zone_density_60m"), 0.0),
                 in_transit=bool(timeline.get("in_transit", False)),
+                confirmed_delivered=bool(timeline.get("confirmed_delivered", True)),
             )
             flags = list(state.get("guardrail_flags", []))
             flags.append("empty_policy_retrieval_fallback")
@@ -288,6 +290,7 @@ class ResolutionAgentGraph:
             zone_density_60m=to_float(timeline.get("zone_density_60m"), 0.0),
             in_transit=bool(timeline.get("in_transit", False)),
             retrieved_clauses=[PolicyChunk.model_validate(c) for c in clauses_raw],
+            confirmed_delivered=bool(timeline.get("confirmed_delivered", True)),
         )
         flags = list(state.get("guardrail_flags", []))
         flags.append("deterministic_fallback")
@@ -299,13 +302,23 @@ class ResolutionAgentGraph:
             "step_count": steps,
         }
 
+    @staticmethod
+    def _build_op_id(order_id: str, customer_id: str, message: str, idempotency_key: str) -> str:
+        """Build stable request-level operation identifier independent of per-request ``trace_id``."""
+        idem_raw = idempotency_key.strip()
+        if not idem_raw:
+            sig = f"{order_id}|{customer_id}|{message.strip().lower()}"
+            idem_raw = hashlib.sha256(sig.encode("utf-8")).hexdigest()[:12]
+        return f"{order_id}:{idem_raw}"
+
     def _build_operation_id(self, state: AgentState) -> str:
         """Build stable request-level idempotency key independent of per-request ``trace_id``."""
-        idem_raw = str(state.get("idempotency_key", "")).strip()
-        if not idem_raw:
-            sig = f"{state['order_id']}|{state.get('customer_id', '')}|{state.get('customer_message', '').strip().lower()}"
-            idem_raw = hashlib.sha256(sig.encode("utf-8")).hexdigest()[:12]
-        return f"{state['order_id']}:{idem_raw}"
+        return self._build_op_id(
+            order_id=state["order_id"],
+            customer_id=str(state.get("customer_id", "")),
+            message=str(state.get("customer_message", "")),
+            idempotency_key=str(state.get("idempotency_key", "")),
+        )
 
     async def _node_guardrail(self, state: AgentState) -> dict[str, object]:
         """Enforce deterministic refund ceilings, order value limits, and text grounding."""
@@ -328,6 +341,7 @@ class ResolutionAgentGraph:
             delay_min=to_int(timeline.get("delay_min"), 0) if timeline else None,
             in_transit=bool(timeline.get("in_transit", False)),
             prior_order_credit_inr=prior_credit,
+            confirmed_delivered=bool(timeline.get("confirmed_delivered", True)),
         )
         all_flags = list(dict.fromkeys([*state.get("guardrail_flags", []), *new_flags]))
         return {
@@ -402,8 +416,29 @@ class ResolutionAgentGraph:
                 raise PermissionError(f"Caller {customer_id} does not own order {order_id}")
             raise LookupError(f"Unknown order_id: {order_id}")
 
+        resolved_trace = trace_id or f"tr_{uuid.uuid4().hex[:12]}"
+        op_id = self._build_op_id(order_id, customer_id, message, idempotency_key or "")
+        committed_op = self.toolkit.store.get_committed_operation(op_id)
+        if committed_op is not None:
+            replay_state: AgentState = {
+                "trace_id": resolved_trace,
+                "idempotency_key": idempotency_key or "",
+                "order_id": order_id,
+                "customer_id": customer_id,
+                "channel": channel,
+                "customer_message": message,
+                "step_count": 1,
+                "max_steps": self.max_steps,
+                "decision": dict(cast(dict[str, object], committed_op["decision"])),
+                "action_result": dict(cast(dict[str, object], committed_op["action_result"])),
+                "guardrail_flags": ["idempotent_operation_replayed"],
+                "injection_blocked": False,
+                "fallback_used": False,
+            }
+            return replay_state
+
         initial: AgentState = {
-            "trace_id": trace_id or f"tr_{uuid.uuid4().hex[:12]}",
+            "trace_id": resolved_trace,
             "idempotency_key": idempotency_key or "",
             "order_id": order_id,
             "customer_id": customer_id,

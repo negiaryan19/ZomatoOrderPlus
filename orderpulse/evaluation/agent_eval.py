@@ -329,6 +329,7 @@ async def _run_agent_eval_async(cfg: Settings) -> dict[str, object]:
         customer_id=str(cases[2]["customer_id"]),
         channel="chat",
         message=str(cases[2]["message"]),
+        idempotency_key="fallback-probe",
     )
     traces["fallback"] = {
         "fallback_used": fb_res.get("fallback_used"),
