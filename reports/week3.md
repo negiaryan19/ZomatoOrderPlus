@@ -2,15 +2,15 @@
 
 ## 1. Hybrid Policy RAG (`orderpulse/rag/`)
 - Indexed **44 policy clauses** across 12 Markdown SOP files using L2-normalised `paraphrase-multilingual-MiniLM-L12-v2` embeddings in FAISS `IndexFlatIP` + min-max normalised `BM25Okapi` + Stage-2 Hinglish/domain reranking (`HybridDomainReranker`).
-- Best `alpha`: **0.5** | Recall@3: **0.975** | MRR: **0.9** | P95 Retrieval Latency: **9.0 ms**
+- Best `alpha`: **0.5** | Recall@3: **0.975** | MRR: **0.9** | P95 Retrieval Latency: **18.39 ms**
 
 ### Alpha Tuning Table (`eval_sets/rag_queries.jsonl`, 60 queries)
 |   alpha |   recall_at_3 |   hit_rate_at_3 |    mrr |   p95_latency_ms |
 |--------:|--------------:|----------------:|-------:|-----------------:|
-|     0   |        0.9417 |          0.9667 | 0.8806 |            13.02 |
-|     0.5 |        0.975  |          1      | 0.9    |             9    |
-|     0.7 |        0.9667 |          0.9833 | 0.9125 |             8.15 |
-|     1   |        0.9333 |          0.95   | 0.9097 |             8.92 |
+|     0   |        0.9417 |          0.9667 | 0.8806 |            15.12 |
+|     0.5 |        0.975  |          1      | 0.9    |            18.39 |
+|     0.7 |        0.9667 |          0.9833 | 0.9125 |            39.11 |
+|     1   |        0.9333 |          0.95   | 0.9097 |            26.55 |
 
 ## 2. Agent & Guardrail Results (`orderpulse/agent/`)
 - Tool-Call Accuracy: **1.0** | Compliance: **100.0%** | Injections Blocked: **40 / 40 (100.0%)**

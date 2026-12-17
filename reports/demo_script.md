@@ -53,8 +53,8 @@ curl -s -X POST http://127.0.0.1:8000/v1/risk/score \
 
 Point out:
 - `predicted_delay_min` (~27.47 min), `risk_band: "HIGH"`, `sla_breach_probability: 1.0`
-- `delay_interval_low` / `delay_interval_high` (`[23.0, 31.94]` at `0.9` conformal coverage)
-- `top_drivers` showing signed IG impact (`distance_x_traffic=19.20 (+2.20m)`)
+- `delay_interval_low` / `delay_interval_high` (~`[23.13, 31.81]` at `+/- 4.34 min`, `0.9` conformal coverage)
+- `top_drivers` showing top-3 signed IG impacts (`distance_x_traffic=19.20 (+2.20m)`)
 
 ---
 
@@ -114,4 +114,4 @@ Switch to browser showing `dashboard/app.py`:
 curl -s http://127.0.0.1:8000/metrics | grep "^orderpulse_" | head -n 12
 ```
 
-- **Closing line:** *"Everything runs end-to-end cleanly offline or with local Ollama/OpenAI via a single `.env` switch, backed by strict typing (`mypy --strict` across 46 source files), 45 automated unit/integration/AppTest checks (93.98% coverage), GitHub Actions CI, and non-root Docker packaging."*
+- **Closing line:** *"Everything runs end-to-end cleanly offline or with local Ollama/OpenAI via a single `.env` switch, backed by strict typing (`mypy --strict` across 46 source files), 46 automated unit/integration/AppTest checks (94.07% coverage), GitHub Actions CI, and non-root Docker packaging."*

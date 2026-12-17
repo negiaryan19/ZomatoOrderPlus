@@ -15,7 +15,7 @@ OrderPulse combines a vectorised, leak-free Pandas pipeline, a multi-input PyTor
 - **PSI Feature Drift (Train vs Test):** `{"distance_km": 0.0007, "kitchen_load_30m": 0.0, "zone_density_60m": 0.0002, "order_value_inr": 0.0039}`
 
 ## 3. RAG, Agent & North Star Impact
-- **Policy Retrieval Recall@3:** 0.975 | **MRR:** 0.9 (P95 latency `9.0 ms`)
+- **Policy Retrieval Recall@3:** 0.975 | **MRR:** 0.9 (P95 latency `18.39 ms`)
 - **Agent Tool-Call Accuracy:** 1.0 | **Compliance:** 100.0% | **Prompt-Injection Block Rate:** 100.0% (40/40) | **Refund Leakage:** ₹0
 - **North Star — Net Refund Cost per 1,000 Orders:** **₹66400.0** vs reactive baseline **₹133800.0** (**50.37% reduction**, target >= 20%)
 
