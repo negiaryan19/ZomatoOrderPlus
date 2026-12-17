@@ -34,10 +34,14 @@ from orderpulse.models.dataset import (
 from orderpulse.models.network import ModelArchConfig, OrderPulseNet
 from orderpulse.models.registry import ModelRegistry, OrderPulsePredictor
 from orderpulse.models.trainer import (
+    Checkpointer,
+    EarlyStopping,
     TrainConfig,
     Trainer,
+    _evaluate_predictions,
     predict_dataset,
     run_one_batch_overfit_test,
+    run_training_pipeline,
 )
 
 
@@ -353,3 +357,80 @@ def test_bias_calibration_ist_timezone_and_numeric_version_sort(
     assert pred_utc.sla_breach_probability == pytest.approx(
         pred_ist.sla_breach_probability, abs=1e-4
     )
+
+
+def test_trainer_helpers_and_full_training_pipeline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cover EarlyStopping, Checkpointer, _evaluate_predictions, SummaryWriter, and run_training_pipeline."""
+    from orderpulse.config import Settings
+    from orderpulse.data.dev_seed import generate_dev_orders_csv
+    from orderpulse.features.pipeline import run_data_pipeline
+
+    # EarlyStopping and Checkpointer state transitions
+    es = EarlyStopping(patience=2, min_delta=1e-3)
+    assert es.step(1.0) is False and es.counter == 0
+    assert es.step(1.0) is False and es.counter == 1
+    assert es.step(0.95) is False and es.counter == 0
+    assert es.step(0.96) is False and es.counter == 1
+    assert es.step(0.97) is True and es.should_stop is True
+
+    mini_model = OrderPulseNet(ModelArchConfig(vocab_sizes={c: 2 for c in CATEGORICAL_FEATURE_COLS}))
+    cp = Checkpointer()
+    assert cp.update(0.8, mini_model) is True
+    assert cp.update(0.9, mini_model) is False
+
+    # _evaluate_predictions when stormy_fest_mask is all False
+    rng = np.random.default_rng(7)
+    logits = rng.normal(0.0, 1.5, size=60).astype(np.float32)
+    y_cls = (rng.random(60) < 0.3).astype(np.float32)
+    delay_t = rng.uniform(0.0, 15.0, size=60).astype(np.float32)
+    delay_p = delay_t + rng.normal(0.0, 1.5, size=60).astype(np.float32)
+    eval_res = _evaluate_predictions(
+        val_logits=logits,
+        val_y_cls=y_cls,
+        test_delay_pred=delay_p,
+        test_logits=logits,
+        test_y_reg=delay_t,
+        test_y_cls=y_cls,
+        stormy_fest_mask=np.zeros(60, dtype=bool),
+    )
+    assert eval_res.stormy_festival_mae == pytest.approx(eval_res.mae)
+
+    # Full run_training_pipeline with offline deterministic note encoder and 1-epoch sweeps
+    raw_csv = generate_dev_orders_csv(tmp_path / "orders_base.csv", n_rows=320, seed=19)
+    processed_dir = tmp_path / "processed"
+    models_dir = tmp_path / "models"
+    reports_dir = tmp_path / "reports"
+    cfg = Settings(
+        project_root=tmp_path,
+        raw_orders_path=raw_csv,
+        processed_dir=processed_dir,
+        models_dir=models_dir,
+        reports_dir=reports_dir,
+        random_seed=19,
+        model_version="v3",
+    )
+    run_data_pipeline(cfg)
+
+    def _stub_encode(notes: list[str], model_name: str = "") -> np.ndarray:
+        _ = model_name
+        vecs = np.full((len(notes), TEXT_EMBEDDING_DIM), 1.0 / np.sqrt(TEXT_EMBEDDING_DIM), dtype=np.float32)
+        return vecs
+
+    monkeypatch.setattr("orderpulse.models.dataset.encode_texts_minilm", _stub_encode)
+    orig_train_cfg = TrainConfig
+    monkeypatch.setattr(
+        "orderpulse.models.trainer.TrainConfig",
+        lambda **kw: orig_train_cfg(**{**kw, "epochs": 1}),
+    )
+
+    promoted = run_training_pipeline(cfg)
+    assert float(str(promoted["mae"])) >= 0.0
+    assert (reports_dir / "week2_experiments.csv").exists()
+    assert (reports_dir / "week2_history.json").exists()
+    assert (models_dir / "v3" / "calibration.json").exists()
+    assert (models_dir / "promoted.json").exists()
+    assert (tmp_path / "runs" / "v3").exists()
+    loaded_bundle = ModelRegistry(models_dir).load()
+    assert loaded_bundle.version == "v3"
