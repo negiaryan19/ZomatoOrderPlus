@@ -28,7 +28,7 @@ from orderpulse.core.schemas import (
     ToolSpec,
 )
 from orderpulse.rag.chunker import parse_policy_corpus
-from orderpulse.rag.embedder import l2_normalize
+from orderpulse.rag.embedder import PolicyEmbedder, l2_normalize
 from orderpulse.rag.retriever import (
     CrossEncoderReranker,
     HybridDomainReranker,
@@ -958,3 +958,42 @@ async def test_security_idor_unknown_order_ledger_repair_and_guardrail_edges(
         known_clause_ids={"GOLD-1.4"},
     )
     assert over_500.action == "ESCALATE" and over_500.policy_clauses == ["ESC-1.2"]
+
+
+def test_policy_embedder_local_fallback_and_l2_normalize_edges(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cover PolicyEmbedder local-cache fallback, empty encode, and 1-D/2-D l2_normalize edge cases."""
+    vec_zero = l2_normalize(np.array([0.0, 0.0], dtype=np.float32))
+    assert np.allclose(vec_zero, [0.0, 0.0])
+
+    vec_1d = l2_normalize(np.array([3.0, 4.0], dtype=np.float32))
+    assert np.allclose(vec_1d, [0.6, 0.8])
+
+    mat_2d = l2_normalize(np.array([[3.0, 4.0], [0.0, 0.0]], dtype=np.float32))
+    assert np.allclose(mat_2d[0], [0.6, 0.8])
+    assert np.allclose(mat_2d[1], [0.0, 0.0])
+
+    calls: list[dict[str, object]] = []
+
+    class _MockST:
+        def __init__(self, model_name: str, **kwargs: object) -> None:
+            calls.append({"model_name": model_name, **kwargs})
+            if kwargs.get("local_files_only"):
+                raise OSError("local cache miss")
+
+        def encode(self, texts: list[str], **kwargs: object) -> np.ndarray:
+            _ = kwargs
+            return np.full((len(texts), 384), 2.0, dtype=np.float32)
+
+    monkeypatch.setattr("orderpulse.rag.embedder.SentenceTransformer", _MockST)
+    embedder = PolicyEmbedder(model_name="mock/minilm")
+    assert len(calls) == 2
+    assert calls[0].get("local_files_only") is True
+    assert "local_files_only" not in calls[1]
+
+    empty_out = embedder.encode([])
+    assert empty_out.shape == (0, 384)
+    encoded = embedder.encode(["late food", "damaged seal"])
+    assert encoded.shape == (2, 384)
+    assert np.allclose(np.linalg.norm(encoded, axis=1), 1.0, atol=1e-5)

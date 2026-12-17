@@ -28,6 +28,7 @@ from orderpulse.models.calibration import (
 from orderpulse.models.dataset import (
     TEXT_EMBEDDING_DIM,
     OrderDataset,
+    encode_texts_minilm,
     order_collate_fn,
     precompute_kitchen_note_embeddings,
 )
@@ -434,3 +435,33 @@ def test_trainer_helpers_and_full_training_pipeline(
     assert (tmp_path / "runs" / "v3").exists()
     loaded_bundle = ModelRegistry(models_dir).load()
     assert loaded_bundle.version == "v3"
+
+
+def test_encode_texts_minilm_empty_and_dedup_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cover encode_texts_minilm empty input short-circuit, local-cache fallback, and dedup."""
+    assert encode_texts_minilm([]).shape == (0, TEXT_EMBEDDING_DIM)
+
+    encoded_calls: list[list[str]] = []
+
+    class _MockMiniLM:
+        def __init__(self, model_name: str, **kwargs: object) -> None:
+            _ = model_name
+            if kwargs.get("local_files_only"):
+                raise OSError("not cached locally")
+
+        def encode(self, texts: list[str], **kwargs: object) -> np.ndarray:
+            _ = kwargs
+            encoded_calls.append(list(texts))
+            out = np.zeros((len(texts), TEXT_EMBEDDING_DIM), dtype=np.float32)
+            for idx in range(len(texts)):
+                out[idx, idx] = 1.0
+            return out
+
+    monkeypatch.setattr("sentence_transformers.SentenceTransformer", _MockMiniLM)
+    mats = encode_texts_minilm(["delayed prep", "fresh order", "delayed prep"])
+    assert mats.shape == (3, TEXT_EMBEDDING_DIM)
+    assert encoded_calls == [["delayed prep", "fresh order"]]
+    assert np.allclose(mats[0], mats[2])
+    assert not np.allclose(mats[0], mats[1])
