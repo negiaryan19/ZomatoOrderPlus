@@ -47,6 +47,18 @@ class OpenAICompatibleLLMClient:
         self.model_name = model_name
         self.api_key = api_key or "ollama"
         self.timeout_seconds = timeout_seconds
+        self._client: httpx.AsyncClient | None = None
+
+    def _get_client(self) -> httpx.AsyncClient:
+        """Return lazily constructed reusable ``httpx.AsyncClient``."""
+        if self._client is None or self._client.is_closed:
+            self._client = httpx.AsyncClient(timeout=self.timeout_seconds)
+        return self._client
+
+    async def aclose(self) -> None:
+        """Close the shared HTTP client connection pool."""
+        if self._client is not None and not self._client.is_closed:
+            await self._client.aclose()
 
     @async_retry_with_backoff(max_attempts=3, base_delay=0.3, jitter=True)
     async def complete(
@@ -81,14 +93,14 @@ class OpenAICompatibleLLMClient:
                 for t in tools
             ]
 
-        async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
-            resp = await client.post(
-                f"{self.base_url}/chat/completions",
-                headers=headers,
-                json=payload,
-            )
-            resp.raise_for_status()
-            data = resp.json()
+        client = self._get_client()
+        resp = await client.post(
+            f"{self.base_url}/chat/completions",
+            headers=headers,
+            json=payload,
+        )
+        resp.raise_for_status()
+        data = resp.json()
 
         choice = data["choices"][0]["message"]
         content = str(choice.get("content") or "")
@@ -131,8 +143,12 @@ class DeterministicOfflineLLMClient:
             user_text = messages[-1].content
 
         # Extract embedded context JSON block if provided by graph node
-        ctx_match = re.search(r"<tool_context>\s*(\{.*\})\s*</tool_context>", user_text, re.DOTALL)
-        ctx: dict[str, object] = json.loads(ctx_match.group(1)) if ctx_match else {}
+        ctx_start = user_text.find("<tool_context>")
+        ctx_end = user_text.rfind("</tool_context>")
+        ctx: dict[str, object] = {}
+        if ctx_start != -1 and ctx_end > ctx_start:
+            raw_block = user_text[ctx_start + len("<tool_context>") : ctx_end].strip()
+            ctx = json.loads(raw_block)
 
         cust_match = re.search(
             r"<customer_message>\s*(.*?)\s*</customer_message>", user_text, re.DOTALL
@@ -179,8 +195,8 @@ class DeterministicOfflineLLMClient:
                 "language": lang,
                 "reasoning_summary": "Escalation required by policy rules.",
             }
-        elif in_transit and prob >= 0.60 and not cold_or_spill and not missing_item:
-            if zone_dens >= 8.0:
+        elif in_transit and not cold_or_spill and not missing_item:
+            if prob >= 0.60 and zone_dens >= 8.0:
                 cites = [c for c in clause_ids if c.startswith(("CX-DEL", "CX-PRO", "OPS-RDR"))][
                     :2
                 ] or clause_ids[:2]
@@ -196,7 +212,7 @@ class DeterministicOfflineLLMClient:
                     "language": lang,
                     "reasoning_summary": "In-transit high risk + congested zone -> REROUTE_ALERT.",
                 }
-            else:
+            elif prob >= 0.60:
                 cites = [c for c in clause_ids if c.startswith(("CX-PRO", "CX-DEL"))][
                     :2
                 ] or clause_ids[:2]
@@ -212,10 +228,51 @@ class DeterministicOfflineLLMClient:
                     "language": lang,
                     "reasoning_summary": "In-transit high risk -> proactive NOTIFY.",
                 }
+            else:
+                cites = [c for c in clause_ids if c.startswith(("CX-PRO", "CX-DEL"))][
+                    :2
+                ] or clause_ids[:2]
+                decision = {
+                    "action": "NOTIFY",
+                    "credit_inr": 0,
+                    "policy_clauses": cites,
+                    "customer_message": (
+                        "Your order is currently in transit with our delivery partner and tracking normally."
+                        if lang == "en"
+                        else "Aapka order abhi delivery partner ke saath raste mein hai aur time par track ho raha hai."
+                    ),
+                    "language": lang,
+                    "reasoning_summary": "Order still in transit (CX-PRO-1.1); no premature cash credit.",
+                }
+        elif in_transit:
+            cites = [c for c in clause_ids if c.startswith(("CX-PRO", "CX-DEL"))][:2] or clause_ids[
+                :2
+            ]
+            decision = {
+                "action": "NOTIFY",
+                "credit_inr": 0,
+                "policy_clauses": cites,
+                "customer_message": (
+                    "Your order is still on the way. Once delivered, we will immediately assist if any food quality issue remains."
+                    if lang == "en"
+                    else "Aapka order abhi raste mein hai. Delivery ke baad agar koi quality issue ho to hum turant madad karenge."
+                ),
+                "language": lang,
+                "reasoning_summary": "Order still in transit; post-delivery quality credits await delivery.",
+            }
         elif (
             claims_late
-            and not in_transit
-            and bool(timeline.get("picked_up_at"))
+            and (
+                bool(timeline.get("confirmed_delivered", False))
+                or (
+                    "confirmed_delivered" not in timeline
+                    and not in_transit
+                    and bool(timeline.get("picked_up_at"))
+                    and str(timeline.get("order_status", "")).upper()
+                    not in {"CANCELLED", "CANCELED", "FAILED", "REJECTED", "RETURNED"}
+                    and to_int(timeline.get("actual_delivery_min"), 0) > 0
+                )
+            )
             and actual_delay <= 0
             and not cold_or_spill
             and not missing_item

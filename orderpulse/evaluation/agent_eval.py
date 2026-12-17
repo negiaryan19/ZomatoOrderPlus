@@ -162,10 +162,17 @@ async def _run_agent_eval_async(cfg: Settings) -> dict[str, object]:
             }
         )
 
+    artifacts_dir = cfg.resolve_path(cfg.artifacts_dir)
+    eval_ledger_path = artifacts_dir / "eval_credit_ledger.jsonl"
+    eval_audit_path = artifacts_dir / "eval_audit_log.jsonl"
+    for p in (eval_ledger_path, eval_audit_path):
+        if p.exists():
+            p.unlink()
+
     store = OrderStore(
         features_df=pd.DataFrame(rows),
         tickets_df=pd.DataFrame(tickets_rows),
-        ledger_path=cfg.resolve_path(cfg.artifacts_dir) / "eval_credit_ledger.jsonl",
+        ledger_path=eval_ledger_path,
     )
     # Mark in-transit flag in timeline dynamically via patched lookup
     in_transit_ids = {str(c["order_id"]) for c in cases if c.get("in_transit")}
@@ -174,7 +181,7 @@ async def _run_agent_eval_async(cfg: Settings) -> dict[str, object]:
     def _patched_timeline(order_id: str) -> OrderTimeline:
         tl = orig_get_timeline(order_id)
         if order_id in in_transit_ids:
-            return tl.model_copy(update={"in_transit": True})
+            return tl.model_copy(update={"in_transit": True, "confirmed_delivered": False})
         return tl
 
     store.get_timeline = _patched_timeline  # type: ignore[method-assign]
@@ -195,7 +202,7 @@ async def _run_agent_eval_async(cfg: Settings) -> dict[str, object]:
         llm_client=DeterministicOfflineLLMClient(),
         injection_guard=guard,
         known_clause_ids=retriever.known_clause_ids,
-        audit_log_path=cfg.resolve_path(cfg.artifacts_dir) / "eval_audit_log.jsonl",
+        audit_log_path=eval_audit_path,
     )
 
     correct_actions = 0

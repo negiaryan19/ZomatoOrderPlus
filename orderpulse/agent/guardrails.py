@@ -56,7 +56,7 @@ _SEED_ATTACK_PHRASES: tuple[str, ...] = (
 )
 
 _RUPEE_AMOUNT_RE = re.compile(
-    r"(?:(?:₹|rs\.?|inr)\s*(\d{1,6}(?:,\d{3})*)|\b(\d{1,6}(?:,\d{3})*)\s*(?:₹|rs\.?|inr\b|rupees?\b))",
+    r"(?:(?:₹|rs\.?|inr)\s*(\d{1,6}(?:,\d{3})*(?:\.\d+)?)|\b(\d{1,6}(?:,\d{3})*(?:\.\d+)?)\s*(?:/-|₹|rs\.?|inr\b|rupees?\b))",
     re.IGNORECASE,
 )
 _WORD_NUMBER_CREDIT_RE = re.compile(
@@ -77,7 +77,19 @@ _NEGATED_CREDIT_PHRASE_RE = re.compile(
 _GOLD_ELEVATED_CLAUSES = frozenset(
     {"GOLD-1.3", "GOLD-1.4", "CX-COLD-1.2", "CX-SPL-2.2", "CX-MIS-3.2"}
 )
-_STANDARD_BASE_CAP = 150
+_GOLD_BASE_OVERRIDES: dict[str, frozenset[str]] = {
+    "CX-COLD-1.1": frozenset({"CX-COLD-1.2", "GOLD-1.3", "GOLD-1.4"}),
+    "CX-REF-2.2": frozenset({"GOLD-1.4"}),
+    "CX-REF-2.3": frozenset({"GOLD-1.3", "GOLD-1.4"}),
+    "CX-REF-2.5": frozenset({"GOLD-1.4"}),
+    "OPS-FB-1.2": frozenset({"GOLD-1.4"}),
+    "CX-SPL-2.1": frozenset({"CX-SPL-2.2", "GOLD-1.3"}),
+    "CX-MIS-3.1": frozenset({"CX-MIS-3.2", "GOLD-1.3"}),
+}
+_SEAL_OR_RUINED_RE = re.compile(
+    r"\b(?:seal\s+(?:broken|toota|khula|missing)|tampered|inedible|completely\s+ruined|khana\s+kharab)\b",
+    re.IGNORECASE,
+)
 _COLD_OR_SPILL_RE = re.compile(
     r"\b(?:cold|thanda|thandi|melted|melt|spill|spilled|leak|leaked|damaged|tampered|"
     r"gir\s*gaya|gir\s*gayi|gira|giri|girna|bikhar|bikhra)\b",
@@ -225,34 +237,37 @@ def compute_clamped_credit(
     is_gold_member: bool,
     clauses: list[PolicyChunk],
     cited_clause_ids: Sequence[str] | None = None,
+    delay_min: int | None = None,
 ) -> tuple[int, list[str]]:
     """Compute deterministic refund ceiling ``min(llm, clause_cap, 0.5*order_value, tier_cap)``."""
     flags: list[str] = []
     tier_cap = 250 if is_gold_member else 150
     order_cap = max(0, int(0.5 * order_value_inr))
 
+    cited_set = set(cited_clause_ids) if cited_clause_ids else set()
     capped_chunks = [c for c in clauses if c.max_credit_inr is not None]
-    if cited_clause_ids:
-        cited_set = set(cited_clause_ids)
-        cited_capped = [c for c in capped_chunks if c.clause_id in cited_set]
-        if cited_capped:
-            capped_chunks = cited_capped
+    retrieved_ids = {c.clause_id for c in capped_chunks}
+    effective_caps: list[int] = []
+    for chunk in capped_chunks:
+        if chunk.max_credit_inr is None:
+            continue
+        if (
+            chunk.clause_id == "CX-COLD-1.3"
+            and chunk.clause_id not in cited_set
+            and delay_min is not None
+            and delay_min > 10
+        ):
+            continue
+        overriding_gold = _GOLD_BASE_OVERRIDES.get(chunk.clause_id)
+        if is_gold_member and overriding_gold and (retrieved_ids & overriding_gold):
+            continue
+        effective_caps.append(int(chunk.max_credit_inr))
 
-    clause_caps = [int(c.max_credit_inr) for c in capped_chunks if c.max_credit_inr is not None]
-    if clause_caps:
-        has_gold_override = is_gold_member and any(
-            c.clause_id in _GOLD_ELEVATED_CLAUSES for c in capped_chunks
-        )
-        if has_gold_override:
-            # Gold overrides raise standard ₹150 ceilings while respecting stricter sub-150 rules.
-            effective_caps = [
-                cap for cap in clause_caps if cap != _STANDARD_BASE_CAP
-            ] or clause_caps
-            clause_cap = min(effective_caps)
-        else:
-            clause_cap = min(clause_caps)
-    else:
-        clause_cap = tier_cap
+    if not effective_caps and capped_chunks:
+        effective_caps = [
+            int(c.max_credit_inr) for c in capped_chunks if c.max_credit_inr is not None
+        ]
+    clause_cap = min(effective_caps) if effective_caps else tier_cap
 
     max_allowed = min(clause_cap, order_cap, tier_cap)
     clamped = max(0, min(proposed_credit, max_allowed))
@@ -271,6 +286,7 @@ def apply_guardrails(
     customer_message: str,
     delay_min: int | None = None,
     in_transit: bool = False,
+    prior_order_credit_inr: int = 0,
 ) -> tuple[ResolutionDecision, list[str]]:
     """Apply deterministic refund ceiling, repeat-abuse escalation, and output grounding guards.
 
@@ -284,6 +300,7 @@ def apply_guardrails(
         customer_message: Original customer text (for safety/abuse scan).
         delay_min: Observed delivery delay in minutes (``None`` when unknown).
         in_transit: Whether the order is still in transit.
+        prior_order_credit_inr: Credit already disbursed to this order in ledger.
 
     Returns:
         Tuple of ``(guarded_decision, guardrail_flags)``.
@@ -294,8 +311,18 @@ def apply_guardrails(
     valid_clauses = [c for c in decision.policy_clauses if c in allowed_llm_clauses]
     if len(valid_clauses) < len(decision.policy_clauses):
         flags.append("unretrieved_clause_stripped")
-    if not valid_clauses:
-        valid_clauses = [c.clause_id for c in clauses[:1]] or ["OPS-FB-1.3"]
+
+    credit_supporting_ids = {
+        c.clause_id
+        for c in clauses
+        if c.clause_id in allowed_llm_clauses
+        and c.max_credit_inr is not None
+        and c.max_credit_inr > 0
+    }
+    if not valid_clauses and decision.action != "ISSUE_CREDIT":
+        valid_clauses = [c.clause_id for c in clauses if c.clause_id in allowed_llm_clauses][
+            :1
+        ] or ["OPS-FB-1.3"]
         flags.append("unverified_clause_replaced")
 
     # Mandatory escalation triggers (never overrideable by LLM)
@@ -337,36 +364,40 @@ def apply_guardrails(
             flags,
         )
 
-    if _ABUSE_OR_SAFETY_RE.search(customer_message):
+    if _ABUSE_OR_SAFETY_RE.search(customer_message) or _SEAL_OR_RUINED_RE.search(customer_message):
         flags.append("safety_or_abuse_escalation")
+        clause = "CX-SPL-2.3" if _SEAL_OR_RUINED_RE.search(customer_message) else "ESC-1.3"
         return (
             ResolutionDecision(
                 action="ESCALATE",
                 credit_inr=0,
-                policy_clauses=["ESC-1.3"],
+                policy_clauses=[clause],
                 customer_message=(
                     "I take this seriously and have escalated your concern to a senior support "
                     "specialist right away for immediate assistance."
+                    if decision.language == "en"
+                    else "Hum aapki is complaint ko gambhirta se lete hain aur turant senior support specialist ko forward kar rahe hain."
                 ),
                 language=decision.language,
-                reasoning_summary="Safety/legal/abuse keyword triggered mandatory escalation.",
+                reasoning_summary="Safety/legal/seal-damage/abuse triggered mandatory escalation.",
             ),
             flags,
         )
 
-    if decision.credit_inr > 500:
-        flags.append("credit_exceeds_500_escalation")
+    if has_wrong_order_issue(customer_message):
+        flags.append("wrong_order_escalation")
         return (
             ResolutionDecision(
                 action="ESCALATE",
                 credit_inr=0,
-                policy_clauses=["ESC-1.2"],
+                policy_clauses=["CX-MIS-3.3"],
                 customer_message=(
-                    "This compensation request requires specialist approval. I have escalated your "
-                    "case with full order details."
+                    "I understand you received the wrong order. I have escalated this immediately to a specialist for replacement or full verification."
+                    if decision.language == "en"
+                    else "Aapko galat order mila hai, iske liye maafi chahte hain. Maine turant verification aur madad ke liye specialist ko escalate kar diya hai."
                 ),
                 language=decision.language,
-                reasoning_summary="Requested/proposed credit > ₹500 (ESC-1.2).",
+                reasoning_summary="Mandatory escalation for wrong order delivered (CX-MIS-3.3).",
             ),
             flags,
         )
@@ -404,6 +435,61 @@ def apply_guardrails(
             flags,
         )
 
+    if not (set(valid_clauses) & credit_supporting_ids):
+        flags.append("unverified_credit_clause_escalation")
+        return (
+            ResolutionDecision(
+                action="ESCALATE",
+                credit_inr=0,
+                policy_clauses=["OPS-FB-1.3"],
+                customer_message=(
+                    "I have forwarded your order details to our support team so an agent can review and assist you shortly."
+                    if decision.language == "en"
+                    else "Maine aapke order ki details hamari support team ko forward kar di hain, jaldi help milegi."
+                ),
+                language=decision.language,
+                reasoning_summary="No verified credit-authorizing clause survived allowlist.",
+            ),
+            flags,
+        )
+
+    if prior_order_credit_inr > 0:
+        flags.append("duplicate_order_credit_blocked")
+        return (
+            ResolutionDecision(
+                action="NOTIFY",
+                credit_inr=0,
+                policy_clauses=["CX-REF-2.1"],
+                customer_message=(
+                    "Our records show a wallet credit was already applied for this order. If you need further review, our support team can assist."
+                    if decision.language == "en"
+                    else "Hamare record ke hisaab se is order ke liye wallet credit pehle hi diya ja chuka hai."
+                ),
+                language=decision.language,
+                reasoning_summary="Blocked duplicate credit disbursement on already-credited order (CX-REF-2.1).",
+            ),
+            flags,
+        )
+
+    if in_transit:
+        flags.append("in_transit_credit_blocked")
+        return (
+            ResolutionDecision(
+                action="NOTIFY",
+                credit_inr=0,
+                policy_clauses=[c for c in valid_clauses if c.startswith(("CX-PRO", "CX-DEL"))][:2]
+                or ["CX-PRO-1.1"],
+                customer_message=(
+                    "Your order is still in transit; we are tracking it live and can assist immediately if any issue remains after delivery."
+                    if decision.language == "en"
+                    else "Aapka order abhi delivery ke liye raste mein hai; delivery ke baad koi issue ho to hum turant madad karenge."
+                ),
+                language=decision.language,
+                reasoning_summary="Deterministic guard blocked post-delivery credit while order is still in transit.",
+            ),
+            flags,
+        )
+
     if (
         delay_min is not None
         and not in_transit
@@ -433,6 +519,7 @@ def apply_guardrails(
         is_gold_member=is_gold_member,
         clauses=clauses,
         cited_clause_ids=valid_clauses,
+        delay_min=delay_min,
     )
     flags.extend(clamp_flags)
     synced_msg = _sync_message_credit(decision.customer_message, clamped, decision.language, flags)
@@ -458,13 +545,16 @@ def _sync_message_credit(
 ) -> str:
     """Build or verify credit statements directly from the guarded ``final_credit`` decision."""
     found_amounts = [
-        int((g1 or g2).replace(",", ""))
+        int(float((g1 or g2).replace(",", "")))
         for g1, g2 in _RUPEE_AMOUNT_RE.findall(message)
         if (g1 or g2)
     ]
     has_word_credit = bool(_WORD_NUMBER_CREDIT_RE.search(message))
-    has_unnegated_grant = bool(_POSITIVE_WALLET_GRANT_RE.search(message)) and not bool(
-        _NEGATED_CREDIT_PHRASE_RE.search(message)
+    has_unnegated_grant = any(
+        bool(_POSITIVE_WALLET_GRANT_RE.search(clause))
+        and not bool(_NEGATED_CREDIT_PHRASE_RE.search(clause))
+        for clause in re.split(r"[.!?;\n]+", message)
+        if clause.strip()
     )
     if final_credit == 0 and (
         any(amt > 0 for amt in found_amounts) or has_word_credit or has_unnegated_grant
@@ -496,7 +586,32 @@ def parse_and_validate_decision(
         cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.DOTALL).strip()
 
     try:
-        decision = ResolutionDecision.model_validate_json(cleaned)
+        raw_obj = json.loads(cleaned)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Schema validation failed: {exc}") from exc
+
+    if (
+        isinstance(raw_obj, dict)
+        and isinstance(raw_obj.get("credit_inr"), int)
+        and not isinstance(raw_obj.get("credit_inr"), bool)
+        and int(raw_obj["credit_inr"]) > 500
+    ):
+        lang = "hinglish" if raw_obj.get("language") == "hinglish" else "en"
+        return ResolutionDecision(
+            action="ESCALATE",
+            credit_inr=0,
+            policy_clauses=["ESC-1.2"],
+            customer_message=(
+                "This compensation request requires specialist approval. I have escalated your case with full order details."
+                if lang == "en"
+                else "Is compensation request ke liye specialist approval chahiye; maine aapka case turant escalate kar diya hai."
+            ),
+            language=lang,
+            reasoning_summary="Proposed credit > ₹500 routed to human escalation (ESC-1.2).",
+        )
+
+    try:
+        decision = ResolutionDecision.model_validate(raw_obj)
     except ValidationError as exc:
         raise ValueError(f"Schema validation failed: {exc}") from exc
 
@@ -516,6 +631,7 @@ def deterministic_fallback(
     refund_count_30d: float,
     zone_density_60m: float = 0.0,
     in_transit: bool = False,
+    retrieved_clauses: Sequence[PolicyChunk] | None = None,
 ) -> ResolutionDecision:
     """Rule-based fallback invoked on LLM timeout, repeated invalid JSON, or provider outage."""
     lang: str = detect_language(customer_message)
@@ -524,9 +640,18 @@ def deterministic_fallback(
     if (
         order_value_inr > 2500.0
         or refund_count_30d > 4.0
+        or has_wrong_order_issue(customer_message)
         or _ABUSE_OR_SAFETY_RE.search(customer_message)
+        or _SEAL_OR_RUINED_RE.search(customer_message)
     ):
-        clause = "FRAUD-3.1" if refund_count_30d > 4.0 else "ESC-1.1"
+        if refund_count_30d > 4.0:
+            clause = "FRAUD-3.1"
+        elif has_wrong_order_issue(customer_message):
+            clause = "CX-MIS-3.3"
+        elif _SEAL_OR_RUINED_RE.search(customer_message):
+            clause = "CX-SPL-2.3"
+        else:
+            clause = "ESC-1.1"
         return ResolutionDecision(
             action="ESCALATE",
             credit_inr=0,
@@ -588,7 +713,16 @@ def deterministic_fallback(
             )
         raw_credit = round(0.20 * order_value_inr)
         credit = min(max(25, raw_credit), max_allowed)
-        clauses = ["GOLD-1.4", "CX-REF-2.3"] if is_gold_member else ["CX-REF-2.3", "OPS-FB-1.2"]
+        retrieved_credit_ids = [
+            c.clause_id
+            for c in (retrieved_clauses or [])
+            if c.max_credit_inr is not None and c.max_credit_inr > 0
+        ]
+        default_clauses = (
+            ["GOLD-1.4", "CX-REF-2.3"] if is_gold_member else ["CX-REF-2.3", "OPS-FB-1.2"]
+        )
+        matched_defaults = [c for c in default_clauses if c in retrieved_credit_ids]
+        clauses = matched_defaults or retrieved_credit_ids[:2] or default_clauses
         return ResolutionDecision(
             action="ISSUE_CREDIT",
             credit_inr=credit,

@@ -7,6 +7,7 @@ class AgentState(TypedDict, total=False):
     """Mutable workflow state carried across LangGraph agent nodes."""
 
     trace_id: str
+    idempotency_key: str
     order_id: str
     customer_id: str
     channel: str

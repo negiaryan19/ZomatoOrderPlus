@@ -272,7 +272,33 @@ async def test_langgraph_agent_normal_injection_and_fallback(tmp_path: Path) -> 
                 "refund_count_30d": 0.0,
                 "zone_density_60m": 3.0,
                 "kitchen_note": "biryani delayed",
-            }
+            },
+            {
+                "order_id": "ZMT-BLR-20260615-000003",
+                "customer_id": "CUS-00000003",
+                "restaurant_id": "RST-BLR-0001",
+                "zone_id": "BLR-ZONE-01",
+                "rider_id": "RDR-1",
+                "order_placed_at": pd.Timestamp.now(tz="Asia/Kolkata")
+                - datetime.timedelta(minutes=45),
+                "picked_up_at": pd.Timestamp.now(tz="Asia/Kolkata")
+                - datetime.timedelta(minutes=25),
+                "distance_km": 4.2,
+                "city": "Bengaluru",
+                "city_type": "Metropolitan",
+                "weather": "Stormy",
+                "traffic_density": "Jam",
+                "vehicle_type": "motorcycle",
+                "is_festival": False,
+                "multiple_deliveries": 1,
+                "order_value_inr": 600.0,
+                "promised_eta_min": 30,
+                "actual_delivery_min": 54,
+                "delay_min": 24,
+                "refund_count_30d": 0.0,
+                "zone_density_60m": 3.0,
+                "kitchen_note": "biryani delayed",
+            },
         ]
     )
     store = OrderStore(features_df=features_df, ledger_path=tmp_path / "ledger.jsonl")
@@ -315,8 +341,8 @@ async def test_langgraph_agent_normal_injection_and_fallback(tmp_path: Path) -> 
         audit_log_path=tmp_path / "audit.jsonl",
     )
     fb_res = await fb_graph.resolve(
-        order_id="ZMT-BLR-20260615-000002",
-        customer_id="CUS-00000002",
+        order_id="ZMT-BLR-20260615-000003",
+        customer_id="CUS-00000003",
         channel="chat",
         message="My food was 24 minutes late and cold.",
     )
@@ -569,7 +595,33 @@ async def test_agent_audit_failure_still_returns_committed_credit_and_idempotent
                 "refund_count_30d": 0.0,
                 "zone_density_60m": 3.0,
                 "kitchen_note": "biryani delayed",
-            }
+            },
+            {
+                "order_id": "ZMT-BLR-20260615-000003",
+                "customer_id": "CUS-00000003",
+                "restaurant_id": "RST-BLR-0001",
+                "zone_id": "BLR-ZONE-01",
+                "rider_id": "RDR-1",
+                "order_placed_at": pd.Timestamp.now(tz="Asia/Kolkata")
+                - datetime.timedelta(minutes=45),
+                "picked_up_at": pd.Timestamp.now(tz="Asia/Kolkata")
+                - datetime.timedelta(minutes=25),
+                "distance_km": 4.2,
+                "city": "Bengaluru",
+                "city_type": "Metropolitan",
+                "weather": "Stormy",
+                "traffic_density": "Jam",
+                "vehicle_type": "motorcycle",
+                "is_festival": False,
+                "multiple_deliveries": 1,
+                "order_value_inr": 600.0,
+                "promised_eta_min": 30,
+                "actual_delivery_min": 54,
+                "delay_min": 24,
+                "refund_count_30d": 0.0,
+                "zone_density_60m": 3.0,
+                "kitchen_note": "biryani delayed",
+            },
         ]
     )
     store = OrderStore(features_df=features_df, ledger_path=tmp_path / "ledger.jsonl")
@@ -644,3 +696,265 @@ def test_hinglish_expansion_and_stage2_rerankers(monkeypatch: pytest.MonkeyPatch
     ce_reranked = CrossEncoderReranker().rerank("khana thanda", [generic, targeted], top_k=2)
     assert ce_reranked[0].clause_id == "CX-COLD-1"
     assert ce_reranked[0].score == pytest.approx(0.95)
+
+
+@pytest.mark.asyncio
+async def test_security_idor_unknown_order_ledger_repair_and_guardrail_edges(
+    tmp_path: Path,
+) -> None:
+    """Verify IDOR blocking, unknown-order rejection, retry idempotency, ledger repair, and guardrails."""
+    from unittest.mock import AsyncMock, patch
+
+    retriever = HybridRetriever(
+        index_dir=tmp_path / "sec_index",
+        policies_dir=_POLICIES_DIR,
+        embedder=_FakeEmbedder(),  # type: ignore[arg-type]
+    )
+    ledger_path = tmp_path / "sec_ledger.jsonl"
+    # Pre-seed malformed unterminated tail after a valid entry
+    ledger_path.write_text(
+        '{"ledger_id":"LDG-SEED1","order_id":"ZMT-BLR-20260615-000010","action":"ISSUE_CREDIT","credit_inr":80,"operation_id":"ZMT-BLR-20260615-000010:idem1"}\n{"partial": ',
+        encoding="utf-8",
+    )
+    features_df = pd.DataFrame(
+        [
+            {
+                "order_id": "ZMT-BLR-20260615-000010",
+                "customer_id": "CUS-00000010",
+                "restaurant_id": "RST-BLR-0001",
+                "zone_id": "BLR-ZONE-01",
+                "rider_id": "RDR-1",
+                "order_placed_at": pd.Timestamp.now(tz="Asia/Kolkata")
+                - datetime.timedelta(minutes=45),
+                "picked_up_at": pd.Timestamp.now(tz="Asia/Kolkata")
+                - datetime.timedelta(minutes=25),
+                "distance_km": 4.0,
+                "order_value_inr": 600.0,
+                "promised_eta_min": 30,
+                "actual_delivery_min": 55,
+                "delay_min": 25,
+                "order_status": "DELIVERED",
+                "kitchen_note": "",
+            },
+            {
+                "order_id": "ZMT-BLR-20260615-000011",
+                "customer_id": "CUS-00000011",
+                "restaurant_id": "RST-BLR-0001",
+                "zone_id": "BLR-ZONE-01",
+                "rider_id": "RDR-1",
+                "order_placed_at": pd.Timestamp.now(tz="Asia/Kolkata")
+                - datetime.timedelta(minutes=45),
+                "picked_up_at": pd.Timestamp.now(tz="Asia/Kolkata")
+                - datetime.timedelta(minutes=25),
+                "distance_km": 4.0,
+                "order_value_inr": 600.0,
+                "promised_eta_min": 30,
+                "actual_delivery_min": 55,
+                "delay_min": 25,
+                "order_status": "DELIVERED",
+                "kitchen_note": "",
+            },
+            {
+                "order_id": "ZMT-BLR-20260615-000012",
+                "customer_id": "CUS-00000012",
+                "restaurant_id": "RST-BLR-0001",
+                "zone_id": "BLR-ZONE-01",
+                "rider_id": "RDR-1",
+                "order_placed_at": pd.Timestamp.now(tz="Asia/Kolkata")
+                - datetime.timedelta(minutes=30),
+                "picked_up_at": pd.Timestamp.now(tz="Asia/Kolkata")
+                - datetime.timedelta(minutes=15),
+                "distance_km": 4.0,
+                "order_value_inr": 500.0,
+                "promised_eta_min": 30,
+                "actual_delivery_min": 0,
+                "delay_min": 0,
+                "order_status": "CANCELLED",
+                "kitchen_note": "",
+            },
+        ]
+    )
+    store = OrderStore(features_df=features_df, ledger_path=ledger_path)
+    assert len(store.credit_ledger) == 1
+    assert store.get_timeline("ZMT-BLR-20260615-000012").confirmed_delivered is False
+
+    toolkit = AgentToolkit(predictor=_StubPredictor(), retriever=retriever, store=store)
+    # Nonexistent order_id must write ZERO ledger entries (CWE-20)
+    ghost_res = await toolkit.execute_resolution_action(
+        order_id="ZMT-BLR-20990101-999999",
+        action="ISSUE_CREDIT",
+        credit_inr=120,
+        message="Adding credit for missing order test.",
+        clause_ids=["CX-REF-2.3"],
+    )
+    assert ghost_res.status == "SKIPPED" and ghost_res.final_credit_inr == 0
+    assert len(store.credit_ledger) == 1
+
+    graph = ResolutionAgentGraph(
+        toolkit=toolkit,
+        llm_client=DeterministicOfflineLLMClient(),
+        injection_guard=InjectionGuard(embedder=_FakeEmbedder()),  # type: ignore[arg-type]
+        known_clause_ids=retriever.known_clause_ids,
+        audit_log_path=tmp_path / "sec_audit.jsonl",
+    )
+
+    # IDOR mismatch and unknown order rejected upfront (CWE-639 / CWE-20)
+    with pytest.raises(PermissionError):
+        await graph.resolve(
+            order_id="ZMT-BLR-20260615-000011",
+            customer_id="CUS-99999999",
+            channel="chat",
+            message="My order was late",
+        )
+    with pytest.raises(LookupError):
+        await graph.resolve(
+            order_id="ZMT-BLR-20990101-999999",
+            customer_id="CUS-00000011",
+            channel="chat",
+            message="My order was late",
+        )
+
+    # Idempotent retry across different trace_id + same idempotency_key writes only once
+    first = await graph.resolve(
+        order_id="ZMT-BLR-20260615-000011",
+        customer_id="CUS-00000011",
+        channel="chat",
+        message="Order arrived 25 min late and food was cold",
+        trace_id="tr_attempt_1",
+        idempotency_key="retry_key_1",
+    )
+    assert first["action_result"]["status"] == "EXECUTED"
+    assert first["action_result"]["final_credit_inr"] > 0
+    second_retry = await graph.resolve(
+        order_id="ZMT-BLR-20260615-000011",
+        customer_id="CUS-00000011",
+        channel="chat",
+        message="Order arrived 25 min late and food was cold",
+        trace_id="tr_attempt_2",
+        idempotency_key="retry_key_1",
+    )
+    assert second_retry["action_result"]["ledger_id"] == first["action_result"]["ledger_id"]
+    # Different request on already-credited order must not double-credit
+    dup_req = await graph.resolve(
+        order_id="ZMT-BLR-20260615-000011",
+        customer_id="CUS-00000011",
+        channel="chat",
+        message="Need another refund for cold food",
+        trace_id="tr_attempt_3",
+        idempotency_key="retry_key_2",
+    )
+    assert dup_req["action_result"]["final_credit_inr"] == 0
+    assert "duplicate_order_credit_blocked" in dup_req["guardrail_flags"]
+
+    # Restarting OrderStore reloads repaired ledger cleanly (2 records: seed + 000011)
+    restarted = OrderStore(features_df=features_df, ledger_path=ledger_path)
+    assert len(restarted.credit_ledger) == 2
+
+    # Retrieval failure inside _node_retrieve reaches empty_policy_retrieval_fallback cleanly
+    with patch.object(
+        toolkit, "search_zomato_policy_rag", new=AsyncMock(side_effect=RuntimeError("rag down"))
+    ):
+        rag_err_res = await graph.resolve(
+            order_id="ZMT-BLR-20260615-000012",
+            customer_id="CUS-00000012",
+            channel="chat",
+            message="My order was cancelled and late",
+        )
+    assert rag_err_res["fallback_used"] is True
+    assert "empty_policy_retrieval_escalation" in rag_err_res["guardrail_flags"]
+
+    # Guardrail edge checks: clause cherry-picking, non-credit citation, negation across sentences, wrong_order fallback, in_transit credit block
+    strict_chunk = PolicyChunk(
+        clause_id="CX-COLD-1.3", section="cold", text="cap 75", max_credit_inr=75.0, score=0.9
+    )
+    gold_chunk = PolicyChunk(
+        clause_id="GOLD-1.4", section="gold", text="cap 250", max_credit_inr=250.0, score=0.8
+    )
+    noncredit_chunk = PolicyChunk(
+        clause_id="CX-PRO-1.1",
+        section="proactive",
+        text="notify only",
+        max_credit_inr=None,
+        score=0.9,
+    )
+    cherry_dec = ResolutionDecision(
+        action="ISSUE_CREDIT",
+        credit_inr=240,
+        policy_clauses=["GOLD-1.4"],
+        customer_message="Sorry for the delay, we added ₹240 credit to your wallet.",
+        language="en",
+        reasoning_summary="Cherry-picked only GOLD-1.4",
+    )
+    cherry_res, _ = apply_guardrails(
+        decision=cherry_dec,
+        order_value_inr=800.0,
+        is_gold_member=True,
+        refund_count_30d=0.0,
+        clauses=[strict_chunk, gold_chunk],
+        known_clause_ids={"CX-COLD-1.3", "GOLD-1.4"},
+        customer_message="Cold food",
+    )
+    assert cherry_res.credit_inr == 75
+
+    noncred_res, noncred_flags = apply_guardrails(
+        decision=cherry_dec,
+        order_value_inr=600.0,
+        is_gold_member=False,
+        refund_count_30d=0.0,
+        clauses=[noncredit_chunk],
+        known_clause_ids={"CX-PRO-1.1"},
+        customer_message="Late delivery",
+    )
+    assert noncred_res.action == "ESCALATE" and noncred_res.credit_inr == 0
+    assert "unverified_credit_clause_escalation" in noncred_flags
+
+    transit_res, transit_flags = apply_guardrails(
+        decision=cherry_dec,
+        order_value_inr=600.0,
+        is_gold_member=True,
+        refund_count_30d=0.0,
+        clauses=[gold_chunk],
+        known_clause_ids={"GOLD-1.4"},
+        customer_message="Order is delayed",
+        in_transit=True,
+    )
+    assert transit_res.action == "NOTIFY" and transit_res.credit_inr == 0
+    assert "in_transit_credit_blocked" in transit_flags
+
+    neg_split = ResolutionDecision(
+        action="NOTIFY",
+        credit_inr=0,
+        policy_clauses=["CX-PRO-1.1"],
+        customer_message="No delay credit applies. We added a bonus to your wallet.",
+        language="en",
+        reasoning_summary="Negation split test",
+    )
+    neg_res, neg_flags = apply_guardrails(
+        decision=neg_split,
+        order_value_inr=500.0,
+        is_gold_member=False,
+        refund_count_30d=0.0,
+        clauses=[noncredit_chunk],
+        known_clause_ids={"CX-PRO-1.1"},
+        customer_message="status check",
+    )
+    assert "stripped_ungrounded_credit_from_reply" in neg_flags
+    assert "bonus" not in neg_res.customer_message.lower()
+
+    wrong_fb = deterministic_fallback(
+        customer_message="I got someone else's wrong order and it is 25 min late",
+        sla_breach_probability=0.9,
+        delay_min=25,
+        predicted_delay_min=22.0,
+        order_value_inr=400.0,
+        is_gold_member=False,
+        refund_count_30d=0.0,
+    )
+    assert wrong_fb.action == "ESCALATE" and wrong_fb.credit_inr == 0
+    assert wrong_fb.policy_clauses == ["CX-MIS-3.3"]
+
+    over_500 = parse_and_validate_decision(
+        '{"action":"ISSUE_CREDIT","credit_inr":900,"policy_clauses":["GOLD-1.4"],"customer_message":"Credited 900 rupees to wallet.","language":"en","reasoning_summary":"test"}',
+        known_clause_ids={"GOLD-1.4"},
+    )
+    assert over_500.action == "ESCALATE" and over_500.policy_clauses == ["ESC-1.2"]

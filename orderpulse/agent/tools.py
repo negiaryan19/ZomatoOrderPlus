@@ -20,8 +20,57 @@ from orderpulse.core.schemas import (
     to_float,
     to_int,
 )
+from orderpulse.features.pipeline import DENSE_FEATURE_COLS
 
 _logger = get_logger("orderpulse.agent.tools")
+
+_NON_DELIVERED_STATUSES = frozenset({"CANCELLED", "CANCELED", "FAILED", "REJECTED", "RETURNED"})
+
+
+def _clean_str(value: object, default: str) -> str:
+    """Convert optional pandas/Python scalar to clean string while handling NA/NaN/NaT."""
+    if value is None or bool(pd.isna(value)):
+        return default
+    text = str(value).strip()
+    return default if text in {"", "nan", "NaN", "None", "<NA>", "NaT"} else text
+
+
+def _sanitize_jsonl_tail(ledger_path: Path) -> list[dict[str, object]]:
+    """Load valid JSONL dicts and atomically strip any partial/corrupt trailing records."""
+    if not ledger_path.exists():
+        return []
+    raw_bytes = ledger_path.read_bytes()
+    text = raw_bytes.decode("utf-8", errors="replace")
+    records: list[dict[str, object]] = []
+    needs_rewrite = bool(text) and not text.endswith("\n")
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            parsed = json.loads(stripped)
+        except json.JSONDecodeError:
+            needs_rewrite = True
+            _logger.warning("quarantined_malformed_ledger_line", path=str(ledger_path))
+            continue
+        if isinstance(parsed, dict):
+            records.append(cast(dict[str, object], parsed))
+        else:
+            needs_rewrite = True
+
+    if needs_rewrite:
+        ledger_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = ledger_path.with_name(f".{ledger_path.name}.{uuid.uuid4().hex[:8]}.tmp")
+        clean_body = "\n".join(json.dumps(r, default=str) for r in records)
+        if clean_body:
+            clean_body += "\n"
+        try:
+            tmp_path.write_text(clean_body, encoding="utf-8")
+            tmp_path.replace(ledger_path)
+        finally:
+            if tmp_path.exists():
+                tmp_path.unlink()
+    return records
 
 
 class PredictOrderRiskArgs(BaseModel):
@@ -80,6 +129,7 @@ class OrderTimeline(BaseModel):
     kitchen_note: str = ""
     zone_density_60m: float = 0.0
     in_transit: bool = False
+    confirmed_delivered: bool = False
 
 
 class OrderStore:
@@ -92,8 +142,10 @@ class OrderStore:
         rider_pings_df: pd.DataFrame | None = None,
         tickets_df: pd.DataFrame | None = None,
         ledger_path: Path | None = None,
+        allow_synthetic_orders: bool = False,
     ) -> None:
         """Index order records by ``order_id`` for O(1) async/sync lookup."""
+        self.allow_synthetic_orders = allow_synthetic_orders
         self.features_by_id: dict[str, dict[str, object]] = {}
         for rec in features_df.to_dict(orient="records"):
             oid = str(rec["order_id"])
@@ -120,28 +172,32 @@ class OrderStore:
         self.ledger_path = ledger_path
         self.credit_ledger: list[dict[str, object]] = []
         self._credit_ops: dict[str, ActionResult] = {}
+        self._order_credit_total: dict[str, int] = {}
         if ledger_path is not None and ledger_path.exists():
-            for raw in ledger_path.read_text(encoding="utf-8").splitlines():
-                if not raw.strip():
-                    continue
-                try:
-                    rec = json.loads(raw)
-                except json.JSONDecodeError:
-                    continue
-                self.credit_ledger.append(rec)
-                op_id = rec.get("operation_id")
+            for ledger_rec in _sanitize_jsonl_tail(ledger_path):
+                self.credit_ledger.append(ledger_rec)
+                credit_amt = to_int(ledger_rec.get("credit_inr"), 0)
+                oid = str(ledger_rec.get("order_id", ""))
+                if oid and credit_amt > 0:
+                    self._order_credit_total[oid] = (
+                        self._order_credit_total.get(oid, 0) + credit_amt
+                    )
+                op_id = ledger_rec.get("operation_id")
                 if isinstance(op_id, str) and op_id:
                     self._credit_ops[op_id] = ActionResult(
                         status="EXECUTED",
-                        final_credit_inr=to_int(rec.get("credit_inr"), 0),
-                        ledger_id=str(rec.get("ledger_id", "")),
+                        final_credit_inr=credit_amt,
+                        ledger_id=str(ledger_rec.get("ledger_id", "")),
                     )
         self.escalations: list[dict[str, object]] = []
         self.notifications: list[dict[str, object]] = []
 
     @classmethod
     def from_processed_dir(
-        cls, processed_dir: Path, ledger_path: Path | None = None
+        cls,
+        processed_dir: Path,
+        ledger_path: Path | None = None,
+        allow_synthetic_orders: bool = False,
     ) -> "OrderStore":
         """Construct ``OrderStore`` from Parquet files in ``data/processed/``."""
         features = pd.read_parquet(processed_dir / "features.parquet")
@@ -158,45 +214,76 @@ class OrderStore:
             rider_pings_df=pings_df,
             tickets_df=tickets_df,
             ledger_path=ledger_path,
+            allow_synthetic_orders=allow_synthetic_orders,
         )
 
-    def get_order_features(self, order_id: str) -> OrderFeatures:
-        """Build typed ``OrderFeatures`` for ``order_id`` (with safe fallback for synthetic IDs)."""
+    def verify_order_ownership(self, order_id: str, customer_id: str) -> tuple[bool, str]:
+        """Verify ``order_id`` exists in store and belongs to ``customer_id``."""
         rec = self.features_by_id.get(order_id)
         if rec is None:
+            if self.allow_synthetic_orders:
+                return True, "synthetic_allowed"
+            return False, "unknown_order"
+        stored_customer = _clean_str(rec.get("customer_id"), "")
+        if stored_customer != customer_id:
+            return False, "customer_ownership_mismatch"
+        return True, "ok"
+
+    def get_order_features(self, order_id: str) -> OrderFeatures:
+        """Build typed ``OrderFeatures`` for ``order_id``."""
+        rec = self.features_by_id.get(order_id)
+        if rec is None:
+            if not self.allow_synthetic_orders:
+                raise KeyError(f"Unknown order_id: {order_id}")
             return OrderFeatures(
                 order_id=order_id,
                 order_placed_at=datetime.now(UTC),
                 distance_km=4.0,
             )
+        precomputed_dense: list[float] | None = None
+        if all(col in rec for col in DENSE_FEATURE_COLS):
+            vals = [to_float(rec.get(col), float("nan")) for col in DENSE_FEATURE_COLS]
+            if all(v == v for v in vals):
+                precomputed_dense = vals
+
+        city_type_val = _clean_str(rec.get("city_type"), "Metropolitan")
+        if city_type_val not in {"Metropolitan", "Urban", "Semi-Urban", "unknown"}:
+            city_type_val = "unknown"
+        traffic_val = _clean_str(rec.get("traffic_density"), "Medium")
+        if traffic_val not in {"Low", "Medium", "High", "Jam", "unknown"}:
+            traffic_val = "unknown"
+
         return OrderFeatures(
             order_id=order_id,
-            restaurant_id=str(rec.get("restaurant_id", "unknown")),
-            zone_id=str(rec.get("zone_id", "unknown")),
-            rider_id=str(rec.get("rider_id", "unknown")),
+            restaurant_id=_clean_str(rec.get("restaurant_id"), "unknown"),
+            zone_id=_clean_str(rec.get("zone_id"), "unknown"),
+            rider_id=_clean_str(rec.get("rider_id"), "unknown"),
             order_placed_at=pd.Timestamp(str(rec["order_placed_at"])).to_pydatetime(),
             distance_km=to_float(rec.get("distance_km"), 3.5),
-            city=str(rec.get("city", "Bengaluru")),
+            city=_clean_str(rec.get("city"), "Bengaluru"),
             city_type=cast(
                 "Literal['Metropolitan', 'Urban', 'Semi-Urban', 'unknown']",
-                str(rec.get("city_type", "Metropolitan")),
+                city_type_val,
             ),
-            weather=str(rec.get("weather", "Sunny")),
+            weather=_clean_str(rec.get("weather"), "Sunny"),
             traffic_density=cast(
                 "Literal['Low', 'Medium', 'High', 'Jam', 'unknown']",
-                str(rec.get("traffic_density", "Medium")),
+                traffic_val,
             ),
-            vehicle_type=str(rec.get("vehicle_type", "motorcycle")),
+            vehicle_type=_clean_str(rec.get("vehicle_type"), "motorcycle"),
             is_festival=bool(rec.get("is_festival", False)),
             multiple_deliveries=to_int(rec.get("multiple_deliveries"), 0),
             order_value_inr=to_float(rec.get("order_value_inr"), 380.0),
-            kitchen_note=str(rec.get("kitchen_note", "")),
+            kitchen_note=_clean_str(rec.get("kitchen_note"), ""),
+            dense_features=precomputed_dense,
         )
 
     def get_timeline(self, order_id: str) -> OrderTimeline:
-        """Return ``OrderTimeline`` for ``order_id`` with lifecycle-derived ``in_transit``."""
+        """Return ``OrderTimeline`` for ``order_id`` with lifecycle-derived status."""
         rec = self.features_by_id.get(order_id)
         if rec is None:
+            if not self.allow_synthetic_orders:
+                raise KeyError(f"Unknown order_id: {order_id}")
             return OrderTimeline(
                 order_id=order_id,
                 customer_id="CUS-00000000",
@@ -208,26 +295,26 @@ class OrderStore:
                 delay_min=0,
                 placed_at=datetime.now(UTC).isoformat(),
                 in_transit=True,
+                confirmed_delivered=False,
             )
-        cust_id = str(rec.get("customer_id", "CUS-00000000"))
+        cust_id = _clean_str(rec.get("customer_id"), "CUS-00000000")
         prep = self.prep_by_id.get(order_id, {})
         ping = self.last_ping_by_id.get(order_id, {})
-        ready_raw = prep.get("food_ready_at")
-        ready_str = None if ready_raw is None or pd.isna(ready_raw) else str(ready_raw)
-        acc_raw = prep.get("accepted_at")
-        acc_str = None if acc_raw is None or pd.isna(acc_raw) else str(acc_raw)
+        ready_str = _clean_str(prep.get("food_ready_at"), "") or None
+        acc_str = _clean_str(prep.get("accepted_at"), "") or None
+        picked_str = _clean_str(rec.get("picked_up_at"), "") or None
+        ping_ts_str = _clean_str(ping.get("ping_ts"), "") or None
         last_speed = ping.get("speed_kmph")
+        last_speed_val = (
+            None if last_speed is None or bool(pd.isna(last_speed)) else to_float(last_speed)
+        )
 
+        status_upper = _clean_str(rec.get("order_status"), "").upper()
         in_transit_val = False
         explicit_in_transit = rec.get("in_transit")
-        if explicit_in_transit is not None and not pd.isna(explicit_in_transit):
+        if explicit_in_transit is not None and not bool(pd.isna(explicit_in_transit)):
             in_transit_val = bool(explicit_in_transit)
-        elif (
-            "order_status" in rec
-            and rec.get("order_status") is not None
-            and not pd.isna(rec.get("order_status"))
-        ):
-            status_upper = str(rec["order_status"]).strip().upper()
+        elif status_upper:
             in_transit_val = status_upper in {
                 "PLACED",
                 "ACCEPTED",
@@ -243,6 +330,18 @@ class OrderStore:
             actual_raw = rec.get("actual_delivery_min")
             in_transit_val = actual_raw is None or bool(pd.isna(actual_raw))
 
+        actual_deliv = to_int(rec.get("actual_delivery_min"), 0 if in_transit_val else 30)
+        delivered_at_present = (
+            "delivered_at" in rec
+            and rec.get("delivered_at") is not None
+            and not bool(pd.isna(rec.get("delivered_at")))
+        )
+        confirmed_delivered = (
+            not in_transit_val
+            and status_upper not in _NON_DELIVERED_STATUSES
+            and (status_upper == "DELIVERED" or delivered_at_present or actual_deliv > 0)
+        )
+
         return OrderTimeline(
             order_id=order_id,
             customer_id=cust_id,
@@ -250,37 +349,48 @@ class OrderStore:
             order_value_inr=to_float(rec.get("order_value_inr"), 380.0),
             refund_count_30d=to_float(rec.get("refund_count_30d"), 0.0),
             promised_eta_min=to_int(rec.get("promised_eta_min"), 30),
-            actual_delivery_min=to_int(rec.get("actual_delivery_min"), 0 if in_transit_val else 30),
+            actual_delivery_min=actual_deliv,
             delay_min=to_int(rec.get("delay_min"), 0),
-            placed_at=str(rec.get("order_placed_at", "")),
+            placed_at=_clean_str(rec.get("order_placed_at"), ""),
             accepted_at=acc_str,
             food_ready_at=ready_str,
-            picked_up_at=str(rec.get("picked_up_at")) if rec.get("picked_up_at") else None,
-            last_ping_ts=str(ping.get("ping_ts")) if ping.get("ping_ts") else None,
-            last_speed_kmph=None if last_speed is None else to_float(last_speed),
-            kitchen_note=str(rec.get("kitchen_note", "")),
+            picked_up_at=picked_str,
+            last_ping_ts=ping_ts_str,
+            last_speed_kmph=last_speed_val,
+            kitchen_note=_clean_str(rec.get("kitchen_note"), ""),
             zone_density_60m=to_float(rec.get("zone_density_60m"), 0.0),
             in_transit=in_transit_val,
+            confirmed_delivered=confirmed_delivered,
         )
 
     def record_ledger_entry(self, entry: dict[str, object]) -> None:
-        """Append credit/escalation record to JSONL ledger file (if configured) then memory."""
+        """Repair any malformed ledger tail, append JSONL record, and update indices."""
         if self.ledger_path is not None:
             self.ledger_path.parent.mkdir(parents=True, exist_ok=True)
+            if self.ledger_path.exists():
+                _sanitize_jsonl_tail(self.ledger_path)
             with self.ledger_path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(entry, default=str) + "\n")
         self.credit_ledger.append(entry)
+        credit_amt = to_int(entry.get("credit_inr"), 0)
+        oid = str(entry.get("order_id", ""))
+        if oid and credit_amt > 0:
+            self._order_credit_total[oid] = self._order_credit_total.get(oid, 0) + credit_amt
         op_id = entry.get("operation_id")
         if isinstance(op_id, str) and op_id:
             self._credit_ops[op_id] = ActionResult(
                 status="EXECUTED",
-                final_credit_inr=to_int(entry.get("credit_inr"), 0),
+                final_credit_inr=credit_amt,
                 ledger_id=str(entry.get("ledger_id", "")),
             )
 
     def get_committed_credit(self, operation_id: str) -> ActionResult | None:
         """Return prior committed ``ActionResult`` if ``operation_id`` already recorded a credit."""
         return self._credit_ops.get(operation_id)
+
+    def get_order_credit_total(self, order_id: str) -> int:
+        """Return total INR credit already committed to ``order_id``."""
+        return self._order_credit_total.get(order_id, 0)
 
 
 class NotifyCustomer:
@@ -316,12 +426,31 @@ class IssueCredit:
         decision: ResolutionDecision,
         order_id: str,
         operation_id: str | None = None,
+        expected_customer_id: str | None = None,
     ) -> ActionResult:
-        """Persist bounded wallet credit idempotently to append-only ledger."""
+        """Persist bounded wallet credit idempotently after existence, ownership, and cap checks."""
+        if expected_customer_id is not None:
+            ok, reason = self.store.verify_order_ownership(order_id, expected_customer_id)
+            if not ok:
+                _logger.warning(
+                    "credit_rejected_ownership_or_missing",
+                    order_id=order_id,
+                    reason=reason,
+                )
+                return ActionResult(status="SKIPPED", final_credit_inr=0)
+        elif not self.store.allow_synthetic_orders and order_id not in self.store.features_by_id:
+            _logger.warning("credit_rejected_unknown_order", order_id=order_id)
+            return ActionResult(status="SKIPPED", final_credit_inr=0)
+
         if operation_id is not None:
             existing = self.store.get_committed_credit(operation_id)
             if existing is not None:
                 return existing
+
+        if self.store.get_order_credit_total(order_id) > 0:
+            _logger.warning("duplicate_order_credit_blocked", order_id=order_id)
+            return ActionResult(status="SKIPPED", final_credit_inr=0)
+
         ledger_id = f"LDG-{uuid.uuid4().hex[:10].upper()}"
         entry: dict[str, object] = {
             "ledger_id": ledger_id,
@@ -454,8 +583,9 @@ class AgentToolkit:
         language: str = "en",
         reasoning_summary: str = "Policy-verified execution.",
         operation_id: str | None = None,
+        expected_customer_id: str | None = None,
     ) -> ActionResult:
-        """Tool 4: Validate action arguments and dispatch to matching ``ActionExecutor``."""
+        """Tool 4: Validate action arguments, ownership, clauses, and dispatch to ``ActionExecutor``."""
         args = ExecuteResolutionActionArgs(
             order_id=order_id,
             action=cast("Literal['NOTIFY', 'ISSUE_CREDIT', 'REROUTE_ALERT', 'ESCALATE']", action),
@@ -463,6 +593,26 @@ class AgentToolkit:
             message=message,
             clause_ids=clause_ids,
         )
+        known_clauses = getattr(self.retriever, "known_clause_ids", None)
+        if known_clauses and any(cid not in known_clauses for cid in args.clause_ids):
+            raise ValueError("Unverified policy clause IDs supplied to execute_resolution_action")
+
+        if expected_customer_id is not None:
+            ok, reason = self.store.verify_order_ownership(args.order_id, expected_customer_id)
+            if not ok:
+                _logger.warning(
+                    "execute_action_rejected_ownership_or_missing",
+                    order_id=args.order_id,
+                    reason=reason,
+                )
+                return ActionResult(status="SKIPPED", final_credit_inr=0)
+        elif (
+            args.action == "ISSUE_CREDIT"
+            and not self.store.allow_synthetic_orders
+            and args.order_id not in self.store.features_by_id
+        ):
+            return ActionResult(status="SKIPPED", final_credit_inr=0)
+
         safe_msg = (
             args.message
             if len(args.message) >= 20
@@ -477,6 +627,11 @@ class AgentToolkit:
             reasoning_summary=reasoning_summary[:300],
         )
         executor = self.executors[args.action]
-        if isinstance(executor, IssueCredit) and operation_id is not None:
-            return await executor.execute(decision, args.order_id, operation_id=operation_id)
+        if isinstance(executor, IssueCredit):
+            return await executor.execute(
+                decision,
+                args.order_id,
+                operation_id=operation_id,
+                expected_customer_id=expected_customer_id,
+            )
         return await executor.execute(decision, args.order_id)
