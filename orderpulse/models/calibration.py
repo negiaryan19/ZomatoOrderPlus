@@ -18,19 +18,21 @@ def clamp_temperature(temperature: float) -> float:
 
 
 class TemperatureScaler(nn.Module):
-    """Post-hoc binary logit calibration via single scalar temperature ``T > 0``."""
+    """Post-hoc binary logit calibration via scalar temperature ``T > 0`` and intercept ``b``."""
 
-    def __init__(self, initial_temperature: float = 1.0) -> None:
-        """Initialize learnable log-temperature parameter.
+    def __init__(self, initial_temperature: float = 1.0, initial_bias: float = 0.0) -> None:
+        """Initialize learnable log-temperature and intercept parameters.
 
         Args:
             initial_temperature: Starting temperature value.
+            initial_bias: Starting logit bias intercept value.
         """
         super().__init__()
         clamped_init = clamp_temperature(initial_temperature)
         self.log_temp = nn.Parameter(
             torch.tensor([float(np.log(clamped_init))], dtype=torch.float32)
         )
+        self.bias = nn.Parameter(torch.tensor([float(initial_bias)], dtype=torch.float32))
 
     def _effective_temp_tensor(self) -> torch.Tensor:
         return torch.clamp(torch.exp(self.log_temp), min=_MIN_TEMPERATURE, max=_MAX_TEMPERATURE)
@@ -40,12 +42,17 @@ class TemperatureScaler(nn.Module):
         """Return effective clamped scalar temperature ``T`` matching ``forward``."""
         return float(self._effective_temp_tensor().item())
 
+    @property
+    def bias_value(self) -> float:
+        """Return fitted scalar calibration logit bias ``b``."""
+        return float(self.bias.item())
+
     def forward(self, logits: torch.Tensor) -> torch.Tensor:
-        """Scale raw logits by ``T``."""
-        return logits / self._effective_temp_tensor()
+        """Scale raw logits by ``T`` and shift by ``b``."""
+        return logits / self._effective_temp_tensor() + self.bias
 
     def fit(self, val_logits: NDArray[np.floating], val_labels: NDArray[np.floating]) -> float:
-        """Learn optimal ``T`` minimizing validation negative log-likelihood (BCE).
+        """Learn optimal ``(T, b)`` minimizing validation negative log-likelihood (BCE).
 
         Args:
             val_logits: Validation raw logits array ``[N]``.
@@ -57,7 +64,7 @@ class TemperatureScaler(nn.Module):
         logits_t = torch.tensor(val_logits, dtype=torch.float32)
         labels_t = torch.tensor(val_labels, dtype=torch.float32)
         criterion = nn.BCEWithLogitsLoss()
-        optimizer = torch.optim.LBFGS([self.log_temp], lr=0.05, max_iter=100)
+        optimizer = torch.optim.LBFGS([self.log_temp, self.bias], lr=0.05, max_iter=100)
 
         def _closure() -> torch.Tensor:
             optimizer.zero_grad()
@@ -69,17 +76,20 @@ class TemperatureScaler(nn.Module):
         return self.temperature
 
 
-def calibrate_logits(logits: NDArray[np.floating], temperature: float) -> NDArray[np.float32]:
-    """Apply temperature scaling ``sigmoid(z / T)`` to raw logits.
+def calibrate_logits(
+    logits: NDArray[np.floating], temperature: float, bias: float = 0.0
+) -> NDArray[np.float32]:
+    """Apply affine calibration ``sigmoid(z / T + b)`` to raw logits.
 
     Args:
         logits: Raw logit predictions.
         temperature: Positive temperature parameter ``T``.
+        bias: Scalar logit intercept ``b`` (default ``0.0``).
 
     Returns:
         Calibrated probabilities in ``(0, 1)``.
     """
-    scaled = np.asarray(logits, dtype=np.float64) / clamp_temperature(temperature)
+    scaled = np.asarray(logits, dtype=np.float64) / clamp_temperature(temperature) + float(bias)
     probs = 1.0 / (1.0 + np.exp(-np.clip(scaled, -50.0, 50.0)))
     return probs.astype(np.float32)
 

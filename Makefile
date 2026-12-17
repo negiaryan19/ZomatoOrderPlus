@@ -4,7 +4,7 @@ PYTHON := .venv/bin/python
 UV := uv
 
 install:
-	$(UV) pip install -e ".[dev]"
+	$(UV) pip install -e ".[dev,ui]"
 
 dev-data:
 	$(PYTHON) -m orderpulse.data.dev_seed

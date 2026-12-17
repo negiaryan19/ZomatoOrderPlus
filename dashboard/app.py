@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 from datetime import UTC, datetime
 from pathlib import Path
+from urllib.parse import urlparse
 
 import httpx
 import pandas as pd
@@ -42,6 +45,17 @@ def _load_zone_summary(processed_dir: Path) -> pd.DataFrame:
     return compute_zone_risk_summary(df)
 
 
+def _is_trusted_token_url(target_url: str, trusted_base: str) -> bool:
+    """Only attach credentials when target matches configured origin and uses HTTPS or loopback HTTP."""
+    parsed = urlparse(target_url)
+    trusted = urlparse(trusted_base)
+    if (parsed.scheme, parsed.netloc) != (trusted.scheme, trusted.netloc):
+        return False
+    if parsed.scheme == "https":
+        return True
+    return parsed.scheme == "http" and (parsed.hostname in {"127.0.0.1", "localhost", "::1"})
+
+
 def main() -> None:
     """Render the interactive OrderPulse Ops Manager console."""
     cfg = get_settings()
@@ -55,9 +69,7 @@ def main() -> None:
         "Hybrid Policy RAG · Guarded LangGraph Agent"
     )
 
-    api_base = st.sidebar.text_input("OrderPulse API URL", value="http://127.0.0.1:8000").rstrip(
-        "/"
-    )
+    api_base = st.sidebar.text_input("OrderPulse API URL", value=cfg.trusted_api_base).rstrip("/")
     if st.sidebar.button("Check API Health"):
         try:
             resp = httpx.get(f"{api_base}/v1/health", timeout=2.0)
@@ -74,7 +86,8 @@ def main() -> None:
     k1, k2, k3, k4 = st.columns(4)
     k1.metric("Delay MAE", f"{m_metrics.get('mae', 'N/A')} min")
     k2.metric("RAG Recall@3", f"{rag_rep.get('best_recall_at_3', 'N/A')}")
-    k3.metric("Refund Leakage", f"₹{agent_rep.get('refund_leakage_inr', 0)}")
+    leakage_val = agent_rep.get("refund_leakage_inr")
+    k3.metric("Refund Leakage", f"₹{leakage_val}" if leakage_val is not None else "N/A")
     k4.metric("North Star Savings", f"{agent_rep.get('north_star_reduction_pct', 'N/A')}%")
 
     tab_map, tab_risk, tab_agent, tab_ledger = st.tabs(
@@ -111,7 +124,9 @@ def main() -> None:
             c1, c2, c3 = st.columns(3)
             order_id = c1.text_input("Order ID", value="ZMT-BLR-20260615-000001")
             distance_km = c2.slider("Distance (km)", 0.5, 25.0, 5.4)
-            weather = c3.selectbox("Weather", ["Stormy", "Sunny", "Cloudy", "Fog", "Windy"])
+            weather = c3.selectbox(
+                "Weather", ["Stormy", "Sunny", "Cloudy", "Fog", "Windy", "Sandstorms"]
+            )
             traffic = c1.selectbox("Traffic Density", ["Jam", "High", "Medium", "Low"])
             is_festival = c2.checkbox("Festival Peak", value=True)
             note = c3.text_input(
@@ -158,19 +173,50 @@ def main() -> None:
         agent_oid = a_col1.text_input("Order ID ", value="ZMT-BLR-20260615-000001")
         cust_id = a_col2.text_input("Customer ID", value="CUS-00000001")
         if st.button("Run Guarded Resolution Agent"):
-            try:
-                resp = httpx.post(
-                    f"{api_base}/v1/agent/resolve",
-                    json={
-                        "order_id": agent_oid,
-                        "customer_id": cust_id,
-                        "channel": "chat",
-                        "message": cust_msg,
-                    },
-                    timeout=10.0,
+            if cfg.api_auth_token and not _is_trusted_token_url(api_base, cfg.trusted_api_base):
+                st.error(
+                    "Refusing to send API credentials to untrusted or non-HTTPS API URL. "
+                    "Configure TRUSTED_API_BASE with HTTPS (or loopback HTTP for local dev)."
                 )
-                resp.raise_for_status()
-                st.json(resp.json())
+            else:
+                try:
+                    headers = {"X-Customer-Id": cust_id}
+                    if cfg.api_auth_token:
+                        tok = cfg.api_auth_token
+                        headers["Authorization"] = f"Bearer {tok}"
+                        headers["X-Customer-Signature"] = hmac.new(
+                            tok.encode("utf-8"),
+                            cust_id.encode("utf-8"),
+                            hashlib.sha256,
+                        ).hexdigest()
+                    resp = httpx.post(
+                        f"{api_base}/v1/agent/resolve",
+                        headers=headers,
+                        json={
+                            "order_id": agent_oid,
+                            "customer_id": cust_id,
+                            "channel": "chat",
+                            "message": cust_msg,
+                        },
+                        timeout=10.0,
+                    )
+                    resp.raise_for_status()
+                    st.json(resp.json())
+                except Exception as exc:
+                    st.error(f"Start the API first (`make serve`): {exc}")
+
+        st.divider()
+        st.subheader("Policy RAG Explorer (`POST /v1/policy/search`)")
+        pol_q = st.text_input("Search Policy SOPs (English or Hinglish)", value="khana thanda late")
+        if st.button("Search Policy Clauses"):
+            try:
+                p_resp = httpx.post(
+                    f"{api_base}/v1/policy/search",
+                    json={"query": pol_q, "k": 5},
+                    timeout=5.0,
+                )
+                p_resp.raise_for_status()
+                st.dataframe(pd.DataFrame(p_resp.json().get("clauses", [])))
             except Exception as exc:
                 st.error(f"Start the API first (`make serve`): {exc}")
 

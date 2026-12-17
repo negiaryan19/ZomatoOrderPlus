@@ -19,10 +19,18 @@ _HINGLISH_MARKERS = re.compile(
 )
 
 
+_TAG_ESCAPE_RE = re.compile(r"<(/?)(customer_message|tool_context)>", re.IGNORECASE)
+
+
+def escape_xml_tags(text: str) -> str:
+    """Escape XML boundary tags in untrusted text so prompt delimiters cannot be closed."""
+    return _TAG_ESCAPE_RE.sub(r"[\1\2]", text)
+
+
 def wrap_customer_message(message: str) -> str:
     """Wrap raw untrusted customer text in ``<customer_message>`` delimiters.
 
-    Escapes any closing delimiter tags inside the customer message so prompt boundaries
+    Escapes any XML delimiter tags inside the customer message so prompt boundaries
     cannot be broken.
 
     Args:
@@ -31,7 +39,7 @@ def wrap_customer_message(message: str) -> str:
     Returns:
         XML-delimited customer payload safe for LLM prompt interpolation.
     """
-    sanitized = message.replace("</customer_message>", "[/customer_message]")
+    sanitized = escape_xml_tags(message)
     return f"<customer_message>\n{sanitized}\n</customer_message>"
 
 

@@ -1,11 +1,13 @@
 """Async FastAPI application serving risk scoring, agent resolution, streaming, and metrics."""
 
+import asyncio
+import hmac
 import json
 import threading
 import time
 import uuid
-from collections import defaultdict, deque
-from collections.abc import AsyncIterator
+from collections import deque
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Annotated, Literal, cast
 
@@ -17,12 +19,17 @@ from orderpulse.api.deps import AppContainer, create_app_container, get_containe
 from orderpulse.api.schemas import (
     AgentResolveRequest,
     AgentResolveResponse,
+    BatchRiskScoreRequest,
+    BatchRiskScoreResponse,
+    ErrorResponse,
     HealthResponse,
+    PolicySearchRequest,
+    PolicySearchResponse,
     RiskScoreRequest,
     RiskScoreResponse,
 )
-from orderpulse.core.logging import get_logger, set_trace_id
-from orderpulse.core.schemas import OrderFeatures, to_int
+from orderpulse.core.logging import get_logger, get_trace_id, set_trace_id
+from orderpulse.core.schemas import OrderFeatures, RiskPrediction, to_int
 
 _logger = get_logger("orderpulse.api.main")
 
@@ -40,24 +47,134 @@ _REQ_LATENCY = Histogram(
 
 
 class SlidingWindowRateLimiter:
-    """Thread-safe and async-safe in-memory per-client rate limiter."""
+    """Thread-safe and async-safe bounded per-client rate limiter."""
 
-    def __init__(self, max_requests_per_min: int = 60) -> None:
+    def __init__(self, max_requests_per_min: int = 60, max_clients: int = 10_000) -> None:
         """Initialize per-IP 60-second sliding window tracker."""
         self.max_requests = max_requests_per_min
-        self._hits: dict[str, deque[float]] = defaultdict(deque)
+        self.max_clients = max_clients
+        self._hits: dict[str, deque[float]] = {}
         self._lock = threading.Lock()
 
     def check(self, client_key: str) -> None:
         """Raise HTTP 429 if client exceeds configured requests per minute."""
         now = time.monotonic()
         with self._lock:
-            dq = self._hits[client_key]
+            dq = self._hits.get(client_key)
+            if dq is None:
+                if len(self._hits) >= self.max_clients:
+                    stale = [k for k, q in self._hits.items() if not q or (now - q[-1] > 60.0)]
+                    for k in stale:
+                        del self._hits[k]
+                    if len(self._hits) >= self.max_clients:
+                        oldest_key = next(iter(self._hits))
+                        del self._hits[oldest_key]
+                dq = deque()
+                self._hits[client_key] = dq
             while dq and now - dq[0] > 60.0:
                 dq.popleft()
             if len(dq) >= self.max_requests:
                 raise HTTPException(status_code=429, detail="Rate limit exceeded")
             dq.append(now)
+
+
+def _to_order_features(payload: RiskScoreRequest) -> OrderFeatures:
+    """Map API ``RiskScoreRequest`` to domain ``OrderFeatures``."""
+    return OrderFeatures(
+        order_id=payload.order_id,
+        restaurant_id=payload.restaurant_id,
+        zone_id=payload.zone_id,
+        rider_id=payload.rider_id,
+        order_placed_at=payload.order_placed_at,
+        distance_km=payload.distance_km,
+        city=payload.city,
+        city_type=payload.city_type,
+        weather=payload.weather,
+        traffic_density=payload.traffic_density,
+        vehicle_type=payload.vehicle_type,
+        is_festival=payload.is_festival,
+        multiple_deliveries=payload.multiple_deliveries,
+        order_value_inr=payload.order_value_inr,
+        kitchen_note=payload.kitchen_note,
+    )
+
+
+def _to_risk_response(pred: RiskPrediction, latency_ms: float) -> RiskScoreResponse:
+    """Map ``RiskPrediction`` to frozen ``RiskScoreResponse``."""
+    return RiskScoreResponse(
+        order_id=pred.order_id,
+        predicted_delay_min=pred.predicted_delay_min,
+        sla_breach_probability=pred.sla_breach_probability,
+        risk_band=pred.risk_band,
+        top_drivers=pred.top_drivers,
+        model_version=pred.model_version,
+        latency_ms=latency_ms,
+        delay_interval_low=pred.delay_interval_low,
+        delay_interval_high=pred.delay_interval_high,
+        delay_interval_coverage=pred.delay_interval_coverage,
+    )
+
+
+def _authorize_agent_caller(
+    request: Request,
+    payload: AgentResolveRequest,
+    ctx: AppContainer,
+) -> None:
+    """Authenticate caller credentials and verify customer ownership before resolving order."""
+    auth_header = request.headers.get("Authorization", "")
+    api_key_header = request.headers.get("X-API-Key", "")
+    supplied_token = ""
+    if auth_header.lower().startswith("bearer "):
+        supplied_token = auth_header[7:].strip()
+    elif api_key_header:
+        supplied_token = api_key_header.strip()
+
+    bound_customer: str | None = None
+    for tok, cid in ctx.settings.api_customer_tokens.items():
+        if supplied_token and hmac.compare_digest(supplied_token, tok):
+            bound_customer = cid
+            break
+
+    expected_token = ctx.settings.api_auth_token.strip()
+    operator_auth = bool(
+        expected_token and supplied_token and hmac.compare_digest(supplied_token, expected_token)
+    )
+
+    if bound_customer is None and not operator_auth:
+        raise HTTPException(status_code=401, detail="Missing or invalid authentication credentials")
+
+    caller_customer = request.headers.get("X-Customer-Id", "").strip()
+    if bound_customer is not None:
+        if not hmac.compare_digest(bound_customer, payload.customer_id) or (
+            caller_customer and not hmac.compare_digest(caller_customer, bound_customer)
+        ):
+            raise HTTPException(
+                status_code=403, detail="Authenticated principal does not match customer_id"
+            )
+    else:
+        sig_header = request.headers.get("X-Customer-Signature", "").strip().lower()
+        expected_sig = hmac.new(
+            expected_token.encode("utf-8"),
+            payload.customer_id.encode("utf-8"),
+            "sha256",
+        ).hexdigest()
+        has_valid_sig = bool(sig_header and hmac.compare_digest(sig_header, expected_sig))
+        is_prod = ctx.settings.app_env.strip().lower() == "production"
+        if is_prod and not has_valid_sig:
+            raise HTTPException(
+                status_code=403,
+                detail="Production operator calls require a valid X-Customer-Signature or customer-scoped token",
+            )
+        if not caller_customer or not hmac.compare_digest(caller_customer, payload.customer_id):
+            raise HTTPException(
+                status_code=403, detail="Authenticated principal does not match customer_id"
+            )
+
+    ok, reason = ctx.store.verify_order_ownership(payload.order_id, payload.customer_id)
+    if not ok:
+        if reason == "unknown_order":
+            raise HTTPException(status_code=404, detail="Order not found")
+        raise HTTPException(status_code=403, detail="Caller is not authorized for this order")
 
 
 def create_app(container: AppContainer | None = None) -> FastAPI:
@@ -76,24 +193,56 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
         app_instance.state.rate_limiter = SlidingWindowRateLimiter(
             max_requests_per_min=app_instance.state.container.settings.api_rate_limit_per_min
         )
-        yield
+        try:
+            yield
+        finally:
+            aclose = getattr(app_instance.state.container.llm_client, "aclose", None)
+            if callable(aclose):
+                res = aclose()
+                if asyncio.iscoroutine(res):
+                    await res
 
     application = FastAPI(
         title="OrderPulse API",
-        version="1.0.0",
+        version="1.1.0",
         description="Delivery Risk Intelligence & Autonomous Order-Resolution Agent",
         lifespan=lifespan,
     )
 
+    @application.middleware("http")
+    async def _trace_and_metrics_middleware(
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
+        req_trace = request.headers.get("X-Trace-ID", "").strip() or f"tr_{uuid.uuid4().hex[:12]}"
+        set_trace_id(req_trace)
+        path = request.url.path
+        t0 = time.perf_counter()
+        status_code = "500"
+        try:
+            response = await call_next(request)
+            status_code = str(response.status_code)
+            response.headers["X-Trace-ID"] = req_trace
+            return response
+        finally:
+            if path.startswith("/v1/"):
+                route = request.scope.get("route")
+                route_path = getattr(route, "path", None)
+                endpoint_label = route_path if isinstance(route_path, str) else "unmatched"
+                _REQ_LATENCY.labels(endpoint=endpoint_label).observe(time.perf_counter() - t0)
+                _REQ_COUNTER.labels(endpoint=endpoint_label, status=status_code).inc()
+
     @application.exception_handler(Exception)
     async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
-        trace_id = f"tr_{uuid.uuid4().hex[:12]}"
-        _logger.error(
+        trace_id = get_trace_id() or f"tr_{uuid.uuid4().hex[:12]}"
+        _logger.exception(
             "unhandled_api_error", path=request.url.path, error=str(exc), trace_id=trace_id
         )
+        err_body = ErrorResponse(detail="Internal server error", trace_id=trace_id)
         return JSONResponse(
             status_code=500,
-            content={"detail": "Internal server error", "trace_id": trace_id},
+            content=err_body.model_dump(),
+            headers={"X-Trace-ID": trace_id},
         )
 
     async def _enforce_rate_limit(request: Request) -> None:
@@ -128,40 +277,49 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
     ) -> RiskScoreResponse:
         """Predict delivery delay and calibrated SLA breach probability for a live order."""
         t0 = time.perf_counter()
-        order = OrderFeatures(
-            order_id=payload.order_id,
-            restaurant_id=payload.restaurant_id,
-            zone_id=payload.zone_id,
-            rider_id=payload.rider_id,
-            order_placed_at=payload.order_placed_at,
-            distance_km=payload.distance_km,
-            city=payload.city,
-            city_type=payload.city_type,
-            weather=payload.weather,
-            traffic_density=payload.traffic_density,
-            vehicle_type=payload.vehicle_type,
-            is_festival=payload.is_festival,
-            multiple_deliveries=payload.multiple_deliveries,
-            order_value_inr=payload.order_value_inr,
-            kitchen_note=payload.kitchen_note,
-        )
-        pred = await ctx.predictor.predict(order)
-        elapsed_s = time.perf_counter() - t0
-        _REQ_LATENCY.labels(endpoint="/v1/risk/score").observe(elapsed_s)
-        _REQ_COUNTER.labels(endpoint="/v1/risk/score", status="200").inc()
+        pred = await ctx.predictor.predict(_to_order_features(payload))
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return _to_risk_response(pred, elapsed_ms)
 
-        return RiskScoreResponse(
-            order_id=pred.order_id,
-            predicted_delay_min=pred.predicted_delay_min,
-            sla_breach_probability=pred.sla_breach_probability,
-            risk_band=pred.risk_band,
-            top_drivers=pred.top_drivers,
-            model_version=pred.model_version,
-            latency_ms=round(elapsed_s * 1000.0, 2),
-            delay_interval_low=pred.delay_interval_low,
-            delay_interval_high=pred.delay_interval_high,
-            delay_interval_coverage=pred.delay_interval_coverage,
+    @application.post(
+        "/v1/risk/score/batch",
+        response_model=BatchRiskScoreResponse,
+        dependencies=[Depends(_enforce_rate_limit)],
+    )
+    async def score_risk_batch(
+        payload: BatchRiskScoreRequest,
+        ctx: Annotated[AppContainer, Depends(get_container)],
+    ) -> BatchRiskScoreResponse:
+        """Predict calibrated SLA breach risk and conformal intervals across a batch."""
+        t0 = time.perf_counter()
+        preds = await asyncio.gather(
+            *(ctx.predictor.predict(_to_order_features(item)) for item in payload.orders)
         )
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return BatchRiskScoreResponse(
+            results=[_to_risk_response(p, p.latency_ms) for p in preds],
+            latency_ms=elapsed_ms,
+        )
+
+    @application.post(
+        "/v1/policy/search",
+        response_model=PolicySearchResponse,
+        dependencies=[Depends(_enforce_rate_limit)],
+    )
+    async def search_policy(
+        payload: PolicySearchRequest,
+        ctx: Annotated[AppContainer, Depends(get_container)],
+    ) -> PolicySearchResponse:
+        """Search Zomato SOP clauses with Hinglish expansion and stage-2 domain reranking."""
+        t0 = time.perf_counter()
+        filters: dict[str, str] = {}
+        if payload.section is not None:
+            filters["section"] = payload.section
+        if payload.is_gold:
+            filters["is_gold"] = "true"
+        clauses = await ctx.retriever.search(payload.query, k=payload.k, filters=filters or None)
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return PolicySearchResponse(clauses=clauses, latency_ms=elapsed_ms)
 
     @application.post(
         "/v1/agent/resolve",
@@ -169,12 +327,14 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
         dependencies=[Depends(_enforce_rate_limit)],
     )
     async def resolve_order(
+        request: Request,
         payload: AgentResolveRequest,
         ctx: Annotated[AppContainer, Depends(get_container)],
     ) -> AgentResolveResponse:
         """Investigate and resolve a disputed or high-risk order within policy guardrails."""
+        _authorize_agent_caller(request, payload, ctx)
         t0 = time.perf_counter()
-        trace_id = f"tr_{uuid.uuid4().hex[:12]}"
+        trace_id = get_trace_id() or f"tr_{uuid.uuid4().hex[:12]}"
         set_trace_id(trace_id)
 
         state = await ctx.agent.resolve(
@@ -183,12 +343,11 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
             channel=payload.channel,
             message=payload.message,
             trace_id=trace_id,
+            idempotency_key=payload.idempotency_key,
         )
         decision = state["decision"]
         action_res = state["action_result"]
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-        _REQ_LATENCY.labels(endpoint="/v1/agent/resolve").observe(elapsed_ms / 1000.0)
-        _REQ_COUNTER.labels(endpoint="/v1/agent/resolve", status="200").inc()
 
         action_str = str(decision["action"])
         return AgentResolveResponse(
@@ -209,11 +368,13 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
         dependencies=[Depends(_enforce_rate_limit)],
     )
     async def resolve_order_stream(
+        request: Request,
         payload: AgentResolveRequest,
         ctx: Annotated[AppContainer, Depends(get_container)],
     ) -> StreamingResponse:
         """Stream resolution tokens and final structured metadata via Server-Sent Events."""
-        trace_id = f"tr_{uuid.uuid4().hex[:12]}"
+        _authorize_agent_caller(request, payload, ctx)
+        trace_id = get_trace_id() or f"tr_{uuid.uuid4().hex[:12]}"
         set_trace_id(trace_id)
 
         async def _event_stream() -> AsyncIterator[str]:
@@ -225,6 +386,7 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
                     channel=payload.channel,
                     message=payload.message,
                     trace_id=trace_id,
+                    idempotency_key=payload.idempotency_key,
                 )
                 decision = state["decision"]
                 action_res = state["action_result"]

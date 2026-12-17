@@ -18,6 +18,7 @@ async def _fire_requests(
     payload: dict[str, object],
     n_requests: int,
     concurrency: int,
+    headers: dict[str, str] | None = None,
 ) -> tuple[list[float], int]:
     """Run concurrent POST requests while recording transport/HTTP errors without aborting."""
     sem = asyncio.Semaphore(concurrency)
@@ -29,14 +30,15 @@ async def _fire_requests(
         async with sem:
             t0 = time.perf_counter()
             try:
-                resp = await client.post(url, json=payload)
+                resp = await client.post(url, json=payload, headers=headers)
             except httpx.RequestError as exc:
                 _logger.warning("load_test_request_error", url=url, error=str(exc))
                 errors += 1
                 return
-            latencies.append((time.perf_counter() - t0) * 1000.0)
             if resp.status_code != 200:
                 errors += 1
+                return
+            latencies.append((time.perf_counter() - t0) * 1000.0)
 
     await asyncio.gather(*[_one() for _ in range(n_requests)])
     return latencies, errors
@@ -63,20 +65,63 @@ async def _fire_risk_requests(
     return await _fire_requests(client, url, payload, n_requests, concurrency)
 
 
+def _sample_agent_target(features_path: object) -> tuple[str, str]:
+    """Resolve a valid (order_id, customer_id) pair from features.parquet when available."""
+    default_pair = ("ZMT-BLR-20260615-000001", "CUS-00000001")
+    try:
+        from pathlib import Path
+
+        path = Path(str(features_path))
+        if not path.exists():
+            return default_pair
+        import pandas as pd
+
+        frame = pd.read_parquet(path, columns=["order_id", "customer_id"]).head(1)
+        if frame.empty:
+            return default_pair
+        return str(frame["order_id"].iloc[0]), str(frame["customer_id"].iloc[0])
+    except Exception:
+        return default_pair
+
+
 async def _fire_agent_requests(
     client: httpx.AsyncClient,
     url: str,
     n_requests: int,
     concurrency: int,
+    api_auth_token: str = "orderpulse-local-dev-token",
+    order_id: str = "ZMT-BLR-20260615-000001",
+    customer_id: str = "CUS-00000001",
+    idempotency_key: str = "load-test-agent-default",
 ) -> tuple[list[float], int]:
     """Run concurrent POST requests to ``/v1/agent/resolve``."""
     payload: dict[str, object] = {
-        "order_id": "ZMT-BLR-20260615-000001",
-        "customer_id": "CUS-00000001",
+        "order_id": order_id,
+        "customer_id": customer_id,
         "channel": "chat",
         "message": "bhai 50 min ho gaye, khana thanda aaya, refund chahiye",
+        "idempotency_key": idempotency_key,
     }
-    return await _fire_requests(client, url, payload, n_requests, concurrency)
+    headers = {
+        "Authorization": f"Bearer {api_auth_token}",
+        "X-Customer-Id": customer_id,
+    }
+    import hashlib
+    import hmac
+
+    headers["X-Customer-Signature"] = hmac.new(
+        api_auth_token.encode("utf-8"),
+        customer_id.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    return await _fire_requests(
+        client,
+        url,
+        payload,
+        n_requests,
+        concurrency,
+        headers=headers,
+    )
 
 
 async def run_load_test(
@@ -90,6 +135,18 @@ async def run_load_test(
     cfg = settings or get_settings()
     configure_logging(cfg.log_level)
 
+    from urllib.parse import urlparse
+
+    parsed_base = urlparse(base_url)
+    if parsed_base.scheme != "https" and parsed_base.hostname not in {
+        "127.0.0.1",
+        "localhost",
+        "::1",
+    }:
+        raise ValueError(
+            "Refusing to transmit bearer credentials over plaintext HTTP to non-loopback host; use HTTPS."
+        )
+
     async with httpx.AsyncClient(base_url=base_url, timeout=15.0) as client:
         # 1. Batch=1 sequential latency check (PRD /v1/risk/score P95 < 40 ms)
         seq_risk_lats, seq_risk_errs = await _fire_risk_requests(
@@ -99,8 +156,18 @@ async def run_load_test(
         risk_lats, risk_errs = await _fire_risk_requests(
             client, "/v1/risk/score", n_risk_requests, concurrency
         )
+        order_id, customer_id = _sample_agent_target(
+            cfg.resolve_path(cfg.processed_dir) / "features.parquet"
+        )
         agent_lats, agent_errs = await _fire_agent_requests(
-            client, "/v1/agent/resolve", n_agent_requests, concurrency
+            client,
+            "/v1/agent/resolve",
+            n_agent_requests,
+            concurrency,
+            api_auth_token=cfg.api_auth_token,
+            order_id=order_id,
+            customer_id=customer_id,
+            idempotency_key=f"load-test-{int(time.time())}",
         )
 
     def _pct(vals: list[float], q: int) -> float:

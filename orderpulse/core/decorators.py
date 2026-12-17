@@ -6,8 +6,10 @@ import inspect
 import json
 import random
 import time
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Coroutine
 from typing import Any, ParamSpec, TypeVar, cast
+from weakref import WeakKeyDictionary
 
 import httpx
 
@@ -46,6 +48,12 @@ def async_retry_with_backoff(
                 try:
                     return await fn(*args, **kwargs)
                 except retry_on as exc:
+                    if (
+                        isinstance(exc, httpx.HTTPStatusError)
+                        and 400 <= exc.response.status_code < 500
+                        and exc.response.status_code not in {408, 429}
+                    ):
+                        raise
                     if attempt == max_attempts:
                         raise
                     delay = base_delay * (2 ** (attempt - 1))
@@ -108,42 +116,87 @@ def log_execution_latency(fn: Callable[P, R]) -> Callable[P, R]:
     return sync_wrapper
 
 
-def _make_cache_key(args: tuple[object, ...], kwargs: dict[str, object]) -> str:
-    """Build a deterministic cache key ignoring an initial ``self`` object identity."""
-    normalized_args = args[1:] if args and hasattr(args[0], "__dict__") else args
-    payload = {"args": normalized_args, "kwargs": kwargs}
-    return json.dumps(payload, sort_keys=True, default=str)
+def _clone_cached(value: R) -> R:
+    """Return a shallow copy of mutable collection results to prevent caller mutation."""
+    if isinstance(value, (list, dict, set)):
+        return cast(R, value.copy())
+    return value
+
+
+def _make_cache_key(
+    sig: inspect.Signature,
+    args: tuple[object, ...],
+    kwargs: dict[str, object],
+    has_instance: bool,
+) -> str:
+    """Build a canonical cache key normalizing positional and keyword arguments."""
+    bound = sig.bind(*args, **kwargs)
+    bound.apply_defaults()
+    items = list(bound.arguments.items())
+    if has_instance and items:
+        items = items[1:]
+    return json.dumps(items, sort_keys=True, default=str)
 
 
 def ttl_cache(
     ttl_seconds: float = 300.0,
+    max_size: int = 512,
 ) -> Callable[[Callable[P, Awaitable[R]]], Callable[P, Coroutine[Any, Any, R]]]:
-    """Cache async function results in memory for ``ttl_seconds`` seconds.
+    """Cache async function results in memory with per-instance isolation and LRU eviction.
 
     Args:
         ttl_seconds: Entry time-to-live in seconds.
+        max_size: Maximum entries per cache bucket before evicting oldest entries.
 
     Returns:
         Decorator preserving the wrapped async function's signature.
     """
     if ttl_seconds <= 0:
         raise ValueError("ttl_seconds must be > 0")
+    if max_size < 1:
+        raise ValueError("max_size must be >= 1")
 
     def decorator(fn: Callable[P, Awaitable[R]]) -> Callable[P, Coroutine[Any, Any, R]]:
-        cache: dict[str, tuple[float, R]] = {}
+        sig = inspect.signature(fn)
+        global_cache: OrderedDict[str, tuple[float, R]] = OrderedDict()
+        instance_caches: WeakKeyDictionary[object, OrderedDict[str, tuple[float, R]]] = (
+            WeakKeyDictionary()
+        )
 
         @functools.wraps(fn)
         async def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
-            key = _make_cache_key(args, kwargs)
+            instance = args[0] if args and hasattr(args[0], "__dict__") else None
+            has_instance = instance is not None
+            if instance is not None:
+                try:
+                    bucket = instance_caches.get(instance)
+                    if bucket is None:
+                        bucket = OrderedDict()
+                        instance_caches[instance] = bucket
+                except TypeError:
+                    bucket = global_cache
+                    has_instance = False
+            else:
+                bucket = global_cache
+
+            key = _make_cache_key(sig, args, kwargs, has_instance=has_instance)
             now = time.monotonic()
-            cached = cache.get(key)
+            cached = bucket.get(key)
             if cached is not None:
                 expires_at, value = cached
                 if now < expires_at:
-                    return value
+                    bucket.move_to_end(key)
+                    return _clone_cached(value)
+                del bucket[key]
+
             result = await fn(*args, **kwargs)
-            cache[key] = (now + ttl_seconds, result)
-            return result
+            expired = [k for k, (exp, _) in bucket.items() if exp <= now]
+            for exp_key in expired:
+                del bucket[exp_key]
+            while len(bucket) >= max_size:
+                bucket.popitem(last=False)
+            bucket[key] = (now + ttl_seconds, _clone_cached(result))
+            return _clone_cached(result)
 
         return wrapper
 

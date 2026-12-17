@@ -124,3 +124,51 @@ def test_resolution_decision_validation() -> None:
             language="en",
             reasoning_summary="Bad clause ID.",
         )
+
+
+@pytest.mark.asyncio
+async def test_ttl_cache_instance_isolation_kwarg_normalization_and_4xx_no_retry() -> None:
+    """Verify per-instance ttl_cache isolation, shallow copy protection, and HTTP 4xx no-retry."""
+
+    class _Box:
+        def __init__(self, tag: str) -> None:
+            self.tag = tag
+            self.calls = 0
+
+        @ttl_cache(ttl_seconds=10.0, max_size=2)
+        async def fetch(self, q: str = "x") -> list[str]:
+            self.calls += 1
+            return [f"{self.tag}:{q}"]
+
+    b1 = _Box("one")
+    b2 = _Box("two")
+    r1 = await b1.fetch("cold")
+    r1.append("mutated")
+    r1_kw = await b1.fetch(q="cold")
+    assert r1_kw == ["one:cold"]
+    assert b1.calls == 1
+    assert await b2.fetch("cold") == ["two:cold"]
+    assert b2.calls == 1
+
+    # Exceed max_size=2 cleanly triggers eviction
+    await b1.fetch("a")
+    await b1.fetch("b")
+    await b1.fetch("cold")
+    assert b1.calls == 4
+
+    attempts = 0
+    req = httpx.Request("POST", "https://example.invalid")
+    resp = httpx.Response(400, request=req)
+
+    @async_retry_with_backoff(max_attempts=3, base_delay=0.001, jitter=False)
+    async def bad_request() -> None:
+        nonlocal attempts
+        attempts += 1
+        raise httpx.HTTPStatusError("client error", request=req, response=resp)
+
+    with pytest.raises(httpx.HTTPStatusError):
+        await bad_request()
+    assert attempts == 1
+
+    masked = mask_pii("Call +91 98765 43210 or 09876543210")
+    assert masked == "Call [PHONE] or [PHONE]"

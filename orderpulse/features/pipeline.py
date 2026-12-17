@@ -222,8 +222,8 @@ class FeaturePipeline:
         Returns:
             Fitted ``FeaturePipeline`` instance.
         """
-        city_s = train_df["city"].astype(str).fillna("unknown")
-        weather_s = train_df["weather"].astype(str).fillna("unknown")
+        city_s = train_df["city"].astype("string").fillna("unknown").astype(str)
+        weather_s = train_df["weather"].astype("string").fillna("unknown").astype(str)
 
         work = train_df[list(DENSE_FEATURE_COLS)].copy()
         work["_city"] = city_s
@@ -257,8 +257,8 @@ class FeaturePipeline:
 
     def _impute_dense(self, df: pd.DataFrame) -> np.ndarray:
         """Fill numeric nulls using ``(city, weather)`` median then global median."""
-        city_vals = df["city"].astype(str).fillna("unknown").tolist()
-        weather_vals = df["weather"].astype(str).fillna("unknown").tolist()
+        city_vals = df["city"].astype("string").fillna("unknown").astype(str).tolist()
+        weather_vals = df["weather"].astype("string").fillna("unknown").astype(str).tolist()
         pairs = list(zip(city_vals, weather_vals, strict=True))
 
         cols_arr: list[np.ndarray] = []

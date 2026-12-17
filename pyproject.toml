@@ -26,7 +26,11 @@ dependencies = [
     "tenacity>=8.3",
     "prometheus-client>=0.20",
     "tabulate>=0.9",
+    "matplotlib>=3.9",
 ]
+
+[project.scripts]
+orderpulse = "orderpulse.cli:main"
 
 [project.optional-dependencies]
 dev = [
@@ -38,7 +42,6 @@ dev = [
     "pandas-stubs>=2.2",
     "pre-commit>=3.7",
     "locust>=2.28",
-    "matplotlib>=3.9",
     "seaborn>=0.13",
     "jupyter>=1.0",
     "ipykernel>=6.29",

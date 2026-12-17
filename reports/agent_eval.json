@@ -8,7 +8,7 @@
   "proactive_notification_rate": 1.0,
   "correct_escalation_rate": 1.0,
   "refund_leakage_inr": 0,
-  "p95_latency_ms": 25.43,
+  "p95_latency_ms": 20.81,
   "fallback_verified": true,
   "orderpulse_net_cost_per_1k_inr": 66400.0,
   "reactive_baseline_cost_per_1k_inr": 133800.0,

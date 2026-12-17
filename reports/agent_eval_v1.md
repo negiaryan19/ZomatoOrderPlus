@@ -146,18 +146,18 @@
 {
   "fallback_used": true,
   "output": {
-    "action": "ISSUE_CREDIT",
-    "credit_inr": 130,
+    "action": "NOTIFY",
+    "credit_inr": 0,
     "policy_clauses": [
-      "GOLD-1.4"
+      "CX-REF-2.1"
     ],
-    "customer_message": "Maafi chahte hain! Policy cap ke hisaab se humne aapke Zomato wallet mein \u20b9130 credit add kar diya hai.",
+    "customer_message": "Hamare record ke hisaab se is order ke liye wallet credit pehle hi diya ja chuka hai.",
     "language": "hinglish",
-    "reasoning_summary": "Deterministic fallback delay credit within tier cap."
+    "reasoning_summary": "Blocked duplicate credit disbursement on already-credited order (CX-REF-2.1)."
   },
   "flags": [
     "deterministic_fallback",
-    "unretrieved_clause_stripped"
+    "duplicate_order_credit_blocked"
   ]
 }
 ```

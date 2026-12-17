@@ -1,6 +1,9 @@
 """Tests for dev_seed, OpenAI/Ollama HTTP client, evaluation suites, and DI container."""
 
 import json
+import pickle
+import re
+import zlib
 from pathlib import Path
 from unittest.mock import patch
 
@@ -13,15 +16,21 @@ from orderpulse.agent.llm_client import (
     DeterministicOfflineLLMClient,
     OpenAICompatibleLLMClient,
 )
-from orderpulse.api.deps import _probe_ollama_model, _select_llm_client, create_app_container
+from orderpulse.api.deps import (
+    _build_note_cache,
+    _probe_ollama_model,
+    _select_llm_client,
+    create_app_container,
+)
 from orderpulse.config import Settings
 from orderpulse.core.schemas import Message, PolicyChunk, ResolutionDecision
 from orderpulse.data.dev_seed import generate_dev_orders_csv
 from orderpulse.data.enrich import build_enriched_tables
 from orderpulse.data.loaders import load_raw_orders
+from orderpulse.evaluation.agent_eval import run_agent_evaluation
 from orderpulse.evaluation.eval_data_builder import build_eval_sets
 from orderpulse.evaluation.load_test import run_load_test
-from orderpulse.evaluation.model_eval import compute_psi
+from orderpulse.evaluation.model_eval import compute_psi, run_model_evaluation
 from orderpulse.evaluation.ops_snapshot import (
     compute_zone_risk_summary,
     load_eval_reports,
@@ -34,6 +43,7 @@ from orderpulse.features.pipeline import (
     build_feature_table,
     time_based_split,
 )
+from orderpulse.models.dataset import _compute_notes_fingerprint
 from orderpulse.models.network import ModelArchConfig, OrderPulseNet
 from orderpulse.models.registry import ModelRegistry
 from orderpulse.models.trainer import _train_tabular_baselines
@@ -289,7 +299,9 @@ async def test_rag_eval_load_test_and_container_init(sample_raw_csv: Path, tmp_p
         patch("orderpulse.api.deps.PolicyEmbedder", _StubEmbedder),
         patch("orderpulse.rag.retriever.PolicyEmbedder", _StubEmbedder),
     ):
-        container = create_app_container(settings=cfg)
+        container = create_app_container(
+            settings=cfg, llm_client_override=DeterministicOfflineLLMClient()
+        )
         assert container.predictor.bundle.version == "v1"
         rag_summary = run_rag_evaluation(settings=cfg)
         assert rag_summary["n_queries"] == 60
@@ -323,6 +335,38 @@ async def test_rag_eval_load_test_and_container_init(sample_raw_csv: Path, tmp_p
         assert int(str(err_summary["agent_errors"])) == 2
         assert err_summary["agent_p95_ms"] == 0.0
 
+    # Non-200 HTTP responses must be counted as errors and excluded from latency percentiles
+    seen_agent_auth: list[str] = []
+
+    def _non_200_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/v1/agent/resolve":
+            seen_agent_auth.append(req.headers.get("authorization", ""))
+            return httpx.Response(503, json={"detail": "busy"})
+        return httpx.Response(429, json={"detail": "rate_limited"})
+
+    non_200_transport = httpx.MockTransport(_non_200_handler)
+    with patch(
+        "orderpulse.evaluation.load_test.httpx.AsyncClient",
+        side_effect=lambda *a, **kw: orig_client(**{**kw, "transport": non_200_transport}),
+    ):
+        non_200_summary = await run_load_test(
+            n_risk_requests=3, n_agent_requests=2, concurrency=2, settings=cfg
+        )
+        assert int(str(non_200_summary["risk_errors"])) == 103
+        assert int(str(non_200_summary["agent_errors"])) == 2
+        assert non_200_summary["risk_p50_ms"] == 0.0
+        assert non_200_summary["agent_p95_ms"] == 0.0
+        assert seen_agent_auth == [f"Bearer {cfg.api_auth_token}"] * 2
+
+    with pytest.raises(ValueError, match="Refusing to transmit bearer credentials"):
+        await run_load_test(
+            base_url="http://remote.example.com:8000",
+            n_risk_requests=1,
+            n_agent_requests=1,
+            concurrency=1,
+            settings=cfg,
+        )
+
 
 def test_ollama_auto_discovery_and_ops_snapshot_and_dashboard(tmp_path: Path) -> None:
     """Verify Ollama model probe/selection, Ops snapshot helpers, and headless Streamlit AppTest."""
@@ -344,6 +388,10 @@ def test_ollama_auto_discovery_and_ops_snapshot_and_dashboard(tmp_path: Path) ->
         assert isinstance(
             _select_llm_client(Settings(llm_provider="ollama")), DeterministicOfflineLLMClient
         )
+
+    null_models_resp = httpx.Response(200, json={"models": None}, request=req)
+    with patch("orderpulse.api.deps.httpx.get", return_value=null_models_resp):
+        assert _probe_ollama_model("http://localhost:11434/v1", "llama3.1:8b") is None
 
     empty_zones = compute_zone_risk_summary(pd.DataFrame())
     assert empty_zones.empty
@@ -389,3 +437,309 @@ def test_ollama_auto_discovery_and_ops_snapshot_and_dashboard(tmp_path: Path) ->
     dashboard_file = Path(__file__).resolve().parent.parent / "dashboard" / "app.py"
     at = AppTest.from_file(str(dashboard_file)).run(timeout=20)
     assert not at.exception
+
+
+def test_deps_promoted_default_and_note_cache_alignment(tmp_path: Path) -> None:
+    """Verify misaligned note embeddings are ignored and promoted.json governs empty model_version."""
+    import pandas as pd
+
+    processed_dir = tmp_path / "processed"
+    processed_dir.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(
+        {
+            "order_id": ["O-1", "O-2"],
+            "kitchen_note": ["note one", "note two"],
+        }
+    ).to_parquet(processed_dir / "features.parquet", index=False)
+
+    # Misaligned order_id order and missing/stale notes_fingerprint must invalidate cache cleanly
+    emb_cols = {f"emb_{i}": [0.1, 0.2] for i in range(384)}
+    pd.DataFrame({"order_id": ["O-2", "O-1"], **emb_cols}).to_parquet(
+        processed_dir / "kitchen_note_embeddings.parquet", index=False
+    )
+    assert _build_note_cache(processed_dir) == {}
+
+    default_emb_model = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+    expected_fp = _compute_notes_fingerprint(["note one", "note two"], model_name=default_emb_model)
+    pd.DataFrame(
+        {"order_id": ["O-1", "O-2"], "notes_fingerprint": [expected_fp, expected_fp], **emb_cols}
+    ).to_parquet(processed_dir / "kitchen_note_embeddings.parquet", index=False)
+    cache = _build_note_cache(processed_dir)
+    assert set(cache.keys()) == {"note one", "note two"}
+    assert _build_note_cache(processed_dir, model_name="different-model") == {}
+
+    # Mutating a note while preserving order_id order invalidates the cache via fingerprint
+    pd.DataFrame({"order_id": ["O-1", "O-2"], "kitchen_note": ["note one", "CHANGED"]}).to_parquet(
+        processed_dir / "features.parquet", index=False
+    )
+    assert _build_note_cache(processed_dir) == {}
+
+    # Promoted version v2 overrides empty cfg.model_version
+    csv_path = generate_dev_orders_csv(tmp_path / "orders_base.csv", n_rows=320, seed=7)
+    cleaned = load_raw_orders(csv_path)
+    enriched = build_enriched_tables(cleaned, seed=7)
+    features = build_feature_table(
+        enriched.orders,
+        enriched.restaurants,
+        enriched.prep_logs,
+        enriched.rider_pings,
+        enriched.support_tickets,
+    )
+    features["split"] = time_based_split(features)
+    train_df = features.loc[features["split"] == "train"].reset_index(drop=True)
+    pipeline = FeaturePipeline().fit(train_df)
+    features.to_parquet(processed_dir / "features.parquet", index=False)
+
+    arch = ModelArchConfig(
+        vocab_sizes={c: len(pipeline.cat_vocabs[c]) for c in CATEGORICAL_FEATURE_COLS}
+    )
+    model = OrderPulseNet(arch)
+    reg = ModelRegistry(tmp_path / "models")
+    reg.save("v1", model, arch, {"mae": 3.0}, {"temperature": 1.0, "tau_star": 0.5}, pipeline)
+    reg.save("v2", model, arch, {"mae": 2.5}, {"temperature": 1.0, "tau_star": 0.5}, pipeline)
+    reg.promote("v2")
+
+    class _StubEmbedder:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            self._model = None
+
+        def encode(self, texts: list[str]) -> np.ndarray:
+            vecs = np.ones((len(texts), 384), dtype=np.float32)
+            return vecs / np.linalg.norm(vecs, axis=1, keepdims=True)
+
+    cfg = Settings(
+        processed_dir=processed_dir,
+        models_dir=tmp_path / "models",
+        index_dir=tmp_path / "index",
+        policies_dir=_POLICIES_DIR,
+        artifacts_dir=tmp_path / "artifacts",
+        eval_sets_dir=tmp_path / "eval_sets",
+        reports_dir=tmp_path / "reports",
+        model_version="",
+    )
+    with (
+        patch("orderpulse.api.deps.PolicyEmbedder", _StubEmbedder),
+        patch("orderpulse.rag.retriever.PolicyEmbedder", _StubEmbedder),
+    ):
+        container = create_app_container(
+            settings=cfg, llm_client_override=DeterministicOfflineLLMClient()
+        )
+        assert container.predictor.bundle.version == "v2"
+
+
+def test_model_and_agent_evaluations_and_dashboard_actions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cover run_model_evaluation, run_agent_evaluation, and interactive dashboard AppTest buttons."""
+    import pandas as pd
+    from streamlit.testing.v1 import AppTest
+
+    from orderpulse.rag.embedder import l2_normalize
+
+    class _HashEmbedder:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            self._model = None
+
+        def encode(self, texts: list[str]) -> np.ndarray:
+            vecs = np.zeros((len(texts), 384), dtype=np.float32)
+            for row_i, txt in enumerate(texts):
+                for tok in re.findall(r"[a-z0-9]+", txt.lower()):
+                    idx = zlib.crc32(tok.encode("utf-8")) % 384
+                    vecs[row_i, idx] += 1.0
+                if float(np.linalg.norm(vecs[row_i])) == 0.0:
+                    vecs[row_i, 0] = 1.0
+            return l2_normalize(vecs)
+
+    processed_dir = tmp_path / "processed"
+    models_dir = tmp_path / "models"
+    index_dir = tmp_path / "index"
+    artifacts_dir = tmp_path / "artifacts"
+    eval_sets_dir = tmp_path / "eval_sets"
+    reports_dir = tmp_path / "reports"
+    for d in (processed_dir, models_dir, index_dir, artifacts_dir, eval_sets_dir, reports_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    csv_path = generate_dev_orders_csv(tmp_path / "orders_base.csv", n_rows=320, seed=13)
+    cleaned = load_raw_orders(csv_path)
+    enriched = build_enriched_tables(cleaned, seed=13)
+    features = build_feature_table(
+        enriched.orders,
+        enriched.restaurants,
+        enriched.prep_logs,
+        enriched.rider_pings,
+        enriched.support_tickets,
+    )
+    features["split"] = time_based_split(features)
+    train_df = features.loc[features["split"] == "train"].reset_index(drop=True)
+    pipeline = FeaturePipeline().fit(train_df)
+    features.to_parquet(processed_dir / "features.parquet", index=False)
+    with (processed_dir / "feature_pipeline.pkl").open("wb") as fh:
+        pickle.dump(pipeline, fh)
+
+    arch = ModelArchConfig(
+        vocab_sizes={c: len(pipeline.cat_vocabs[c]) for c in CATEGORICAL_FEATURE_COLS}
+    )
+    model = OrderPulseNet(arch)
+    reg = ModelRegistry(models_dir)
+    reg.save(
+        "v1",
+        model,
+        arch,
+        {"mae": 99.0, "best_baseline_mae": 5.0},
+        {"temperature": 1.1, "bias": -0.2, "tau_star": 0.45, "conformal_q90": 4.0},
+        pipeline,
+    )
+    reg.promote("v1")
+
+    (reports_dir / "week2_history.json").write_text(
+        json.dumps(
+            [
+                {"epoch": 1, "train_loss": 1.4, "val_loss": 1.2},
+                {"epoch": 2, "train_loss": 1.0, "val_loss": 0.95},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    pd.DataFrame([{"run": "baseline_linear_logistic", "mae": 5.0}]).to_csv(
+        reports_dir / "week2_experiments.csv", index=False
+    )
+
+    cfg = Settings(
+        project_root=tmp_path,
+        processed_dir=processed_dir,
+        models_dir=models_dir,
+        index_dir=index_dir,
+        policies_dir=_POLICIES_DIR,
+        artifacts_dir=artifacts_dir,
+        eval_sets_dir=eval_sets_dir,
+        reports_dir=reports_dir,
+        api_auth_token="test-dash-token",
+    )
+
+    def _stub_encode(notes: list[str], model_name: str = "") -> np.ndarray:
+        _ = model_name
+        return np.full((len(notes), 384), 1.0 / np.sqrt(384), dtype=np.float32)
+
+    monkeypatch.setattr("orderpulse.models.dataset.encode_texts_minilm", _stub_encode)
+    with patch("orderpulse.rag.retriever.PolicyEmbedder", _HashEmbedder):
+        model_summary = run_model_evaluation(settings=cfg)
+        assert (reports_dir / "week2.md").exists()
+        assert (reports_dir / "model_eval.json").exists()
+        assert (reports_dir / "figures" / "week2_learning_curves.png").exists()
+        assert isinstance(model_summary["metrics"], dict)
+        assert model_summary["metrics"]["mae"] != 99.0
+
+        rag_summary = run_rag_evaluation(settings=cfg)
+        assert rag_summary["n_queries"] == 60
+
+        agent_summary = run_agent_evaluation(settings=cfg)
+        assert agent_summary["n_cases"] == 120
+        assert agent_summary["injection_block_rate"] == 1.0
+        assert agent_summary["fallback_verified"] is True
+        assert (reports_dir / "agent_eval_v1.md").exists()
+        assert (reports_dir / "week3.md").exists()
+        assert (reports_dir / "final_report.md").exists()
+
+    # Interactive dashboard AppTest exercising health, risk score, agent resolve, policy search, and city filter
+    (artifacts_dir / "credit_ledger.jsonl").write_text(
+        json.dumps({"order_id": "ZMT-BLR-20260615-000001", "credit_inr": 75}) + "\n",
+        encoding="utf-8",
+    )
+    (artifacts_dir / "audit_log.jsonl").write_text(
+        json.dumps({"order_id": "ZMT-BLR-20260615-000001", "action": "ISSUE_CREDIT"}) + "\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("PROJECT_ROOT", str(tmp_path))
+    monkeypatch.setenv("PROCESSED_DIR", str(processed_dir))
+    monkeypatch.setenv("ARTIFACTS_DIR", str(artifacts_dir))
+    monkeypatch.setenv("REPORTS_DIR", str(reports_dir))
+    monkeypatch.setenv("API_AUTH_TOKEN", "test-dash-token")
+
+    hit_routes: list[tuple[str, str]] = []
+    seen_auth_headers: list[tuple[str, str | None]] = []
+
+    def _mock_get(url: str, **kwargs: object) -> httpx.Response:
+        _ = kwargs
+        hit_routes.append(("GET", url))
+        if not url.endswith("/v1/health"):
+            raise AssertionError(f"Unexpected GET URL: {url}")
+        return httpx.Response(200, json={"status": "ok"}, request=httpx.Request("GET", url))
+
+    def _mock_post(url: str, **kwargs: object) -> httpx.Response:
+        hit_routes.append(("POST", url))
+        hdrs = kwargs.get("headers")
+        auth_val = hdrs.get("Authorization") if isinstance(hdrs, dict) else None
+        seen_auth_headers.append((url, str(auth_val) if auth_val is not None else None))
+        req = httpx.Request("POST", url)
+        if url.endswith("/v1/risk/score"):
+            return httpx.Response(
+                200,
+                json={
+                    "risk_band": "HIGH",
+                    "sla_breach_probability": 0.82,
+                    "predicted_delay_min": 18.5,
+                    "delay_interval_low": 14.5,
+                    "delay_interval_high": 22.5,
+                    "top_drivers": ["distance_km=5.40 (+3.10m)"],
+                },
+                request=req,
+            )
+        if url.endswith("/v1/agent/resolve"):
+            return httpx.Response(
+                200,
+                json={"decision": {"action": "ISSUE_CREDIT", "credit_inr": 75}},
+                request=req,
+            )
+        if url.endswith("/v1/policy/search"):
+            return httpx.Response(
+                200,
+                json={"clauses": [{"clause_id": "CX-COLD-1.3", "score": 0.91}]},
+                request=req,
+            )
+        raise AssertionError(f"Unexpected POST URL: {url}")
+
+    dashboard_file = Path(__file__).resolve().parent.parent / "dashboard" / "app.py"
+    with (
+        patch("httpx.get", side_effect=_mock_get),
+        patch("httpx.post", side_effect=_mock_post),
+    ):
+        at = AppTest.from_file(str(dashboard_file)).run(timeout=20)
+        assert not at.exception
+        if at.selectbox:
+            cities_opts = list(at.selectbox[0].options)
+            if len(cities_opts) > 1:
+                at.selectbox[0].select(cities_opts[1]).run(timeout=20)
+
+        for label, expected_suffix in (
+            ("Check API Health", "/v1/health"),
+            ("Score Order Risk", "/v1/risk/score"),
+            ("Run Guarded Resolution Agent", "/v1/agent/resolve"),
+            ("Search Policy Clauses", "/v1/policy/search"),
+        ):
+            matches = [b for b in at.button if b.label == label]
+            assert len(matches) == 1, f"Missing expected button {label}"
+            matches[0].click()
+            at.run(timeout=20)
+            assert not at.exception
+            assert any(u.endswith(expected_suffix) for _, u in hit_routes)
+            if label == "Check API Health":
+                assert len(at.sidebar.success) >= 1
+            elif label == "Score Order Risk":
+                assert len(at.success) >= 1
+            elif label == "Run Guarded Resolution Agent":
+                assert len(at.json) >= 1
+            elif label == "Search Policy Clauses":
+                assert len(at.dataframe) >= 1
+
+        # Changing sidebar URL to an untrusted remote server must block credential transmission
+        pre_count = len(seen_auth_headers)
+        url_inputs = [ti for ti in at.sidebar.text_input if ti.label == "OrderPulse API URL"]
+        assert len(url_inputs) == 1
+        url_inputs[0].set_value("https://evil-attacker.example.com")
+        agent_btn = next(b for b in at.button if b.label == "Run Guarded Resolution Agent")
+        agent_btn.click()
+        at.run(timeout=20)
+        assert not at.exception
+        assert len(seen_auth_headers) == pre_count
+        assert any("untrusted" in err.value.lower() for err in at.error)

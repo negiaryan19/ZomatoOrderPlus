@@ -122,6 +122,7 @@ class EvalResult:
     ece_calibrated: float
     stormy_festival_mae: float
     temperature: float
+    bias: float = 0.0
 
 
 class Trainer:
@@ -337,9 +338,10 @@ def _evaluate_predictions(
     raw_probs = calibrate_logits(test_logits, 1.0)
     scaler = TemperatureScaler()
     temp = scaler.fit(val_logits, val_y_cls)
-    cal_probs = calibrate_logits(test_logits, temp)
+    bias = scaler.bias_value
+    cal_probs = calibrate_logits(test_logits, temp, bias)
 
-    val_cal_probs = calibrate_logits(val_logits, temp)
+    val_cal_probs = calibrate_logits(val_logits, temp, bias)
     cost_info = cost_optimal_threshold(val_cal_probs, val_y_cls)
     preds_bin = (cal_probs >= cost_info.optimal_threshold).astype(np.int32)
 
@@ -358,6 +360,7 @@ def _evaluate_predictions(
         ece_calibrated=ece(cal_probs, test_y_cls),
         stormy_festival_mae=sf_mae,
         temperature=temp,
+        bias=bias,
     )
 
 
@@ -606,7 +609,8 @@ def run_training_pipeline(settings: Settings | None = None) -> dict[str, object]
         patience=5,
     )
     final_model = OrderPulseNet(base_arch)
-    tb_dir = cfg.resolve_path(Path("runs")) / cfg.model_version
+    target_version = cfg.model_version.strip() or "v1"
+    tb_dir = cfg.resolve_path(Path("runs")) / target_version
     trainer = Trainer(final_model, final_cfg, log_dir=tb_dir)
     trainer.fit(train_loader, val_loader)
 
@@ -619,9 +623,9 @@ def run_training_pipeline(settings: Settings | None = None) -> dict[str, object]
     conformal_q90 = fit_conformal_quantile(val_reg, val_y_reg, alpha=0.10)
     conformal_test_cov = conformal_interval_coverage(te_reg, te_y_reg, conformal_q90)
 
-    val_cal_probs = calibrate_logits(val_logits, final_eval.temperature)
+    val_cal_probs = calibrate_logits(val_logits, final_eval.temperature, final_eval.bias)
     cost_analysis = cost_optimal_threshold(val_cal_probs, val_y_cls)
-    test_cal_probs = calibrate_logits(te_logits, final_eval.temperature)
+    test_cal_probs = calibrate_logits(te_logits, final_eval.temperature, final_eval.bias)
     _, test_baseline_cost_1k, test_savings_1k = evaluate_cost_at_threshold(
         test_cal_probs, te_y_cls, threshold=cost_analysis.optimal_threshold
     )
@@ -645,6 +649,7 @@ def run_training_pipeline(settings: Settings | None = None) -> dict[str, object]
     }
     calibration_payload = {
         "temperature": round(final_eval.temperature, 6),
+        "bias": round(final_eval.bias, 6),
         "ece_before": round(final_eval.ece_raw, 6),
         "ece_after": round(final_eval.ece_calibrated, 6),
         "tau_star": round(cost_analysis.optimal_threshold, 4),
@@ -654,14 +659,14 @@ def run_training_pipeline(settings: Settings | None = None) -> dict[str, object]
 
     registry = ModelRegistry(models_dir)
     registry.save(
-        version=cfg.model_version,
+        version=target_version,
         model=final_model,
         arch=base_arch,
         metrics=promoted_metrics,
         calibration=calibration_payload,
         pipeline=pipeline,
     )
-    registry.promote(cfg.model_version)
+    registry.promote(target_version)
 
     exp_df = pd.DataFrame(experiments)
     exp_df.to_csv(reports_dir / "week2_experiments.csv", index=False)

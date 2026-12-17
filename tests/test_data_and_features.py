@@ -284,3 +284,74 @@ def test_dev_seed_refuses_silent_overwrite(tmp_path: Path) -> None:
     with pytest.raises(FileExistsError):
         generate_dev_orders_csv(out_csv, n_rows=10, seed=42)
     assert out_csv.read_text(encoding="utf-8") == "existing-real-data\n"
+
+
+def test_festival_distribution_delivery_timestamps_and_pipeline_na(tmp_path: Path) -> None:
+    """Verify balanced festival days across splits, post-placement ping/ticket bounds, and NA city/weather."""
+    from orderpulse.data.dev_seed import generate_dev_orders_csv
+
+    csv_path = generate_dev_orders_csv(tmp_path / "orders_base.csv", n_rows=1200, seed=11)
+    cleaned = load_raw_orders(csv_path)
+    enriched = build_enriched_tables(cleaned, seed=11)
+    features = build_feature_table(
+        enriched.orders,
+        enriched.restaurants,
+        enriched.prep_logs,
+        enriched.rider_pings,
+        enriched.support_tickets,
+    )
+    split = time_based_split(features)
+    for sp in ("train", "val", "test"):
+        rate = float(features.loc[split == sp, "is_festival"].mean())
+        assert rate > 0.02, f"Missing festival orders in split {sp}: {rate}"
+
+    # Verify ping and ticket timestamps align with order_placed_at + actual_delivery_min
+    order_lookup = enriched.orders.set_index("order_id")
+    first_ticket = enriched.support_tickets.iloc[0]
+    t_ord = order_lookup.loc[str(first_ticket["order_id"])]
+    min_ticket_ts = t_ord["order_placed_at"] + datetime.timedelta(
+        minutes=int(t_ord["actual_delivery_min"])
+    )
+    max_ticket_ts = min_ticket_ts + datetime.timedelta(minutes=25)
+    assert min_ticket_ts <= first_ticket["created_at"] <= max_ticket_ts
+
+    # Rider pings for eligible post-pickup rides must end by order_placed_at + actual_delivery_min
+    ping_max_by_order = enriched.rider_pings.groupby("order_id")["ping_ts"].max()
+    eligible_checked = 0
+    for oid_raw, placed_at, act_deliv, picked_at in zip(
+        enriched.orders["order_id"],
+        enriched.orders["order_placed_at"],
+        enriched.orders["actual_delivery_min"],
+        enriched.orders["picked_up_at"],
+        strict=True,
+    ):
+        oid = str(oid_raw)
+        delivered_ts = placed_at + datetime.timedelta(minutes=int(act_deliv))
+        ride_min = (delivered_ts - picked_at).total_seconds() / 60.0
+        if ride_min >= 1.0 and oid in ping_max_by_order.index:
+            assert ping_max_by_order[oid] <= delivered_ts
+            eligible_checked += 1
+            if eligible_checked >= 15:
+                break
+    assert eligible_checked >= 1
+
+    # Missing city/weather values must fall back to "unknown" and group medians must be used over global median
+    na_df = features.iloc[:4].copy()
+    na_df["city"] = pd.Series(
+        [pd.NA, None, "Bengaluru", "Mumbai"], index=na_df.index, dtype="object"
+    )
+    na_df["weather"] = pd.Categorical([None, "Sunny", None, "Rainy"])
+    na_df["distance_km"] = [2.0, 4.0, 20.0, 6.0]
+    pipeline = FeaturePipeline().fit(na_df)
+    grp_keys = set(pipeline.group_medians["distance_km"].keys())
+    assert {("unknown", "unknown"), ("unknown", "Sunny"), ("Bengaluru", "unknown")} <= grp_keys
+    assert "<NA>" not in {k[0] for k in grp_keys} | {k[1] for k in grp_keys}
+
+    probe = na_df.iloc[[2]].copy()
+    probe["distance_km"] = np.nan
+    imputed = pipeline._impute_dense(probe)
+    dist_idx = list(DENSE_FEATURE_COLS).index("distance_km")
+    assert imputed[0, dist_idx] == pytest.approx(20.0)
+    assert pipeline.global_medians["distance_km"] != pytest.approx(20.0)
+    transformed = pipeline.transform_dense(na_df)
+    assert np.isfinite(transformed).all()

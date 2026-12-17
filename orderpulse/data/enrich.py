@@ -494,9 +494,7 @@ def build_enriched_tables(
     prep_duration = (
         orders_enriched["picked_up_at"] - accepted_at
     ).dt.total_seconds().to_numpy() / 60.0
-    delay_note_prob = np.clip(
-        0.10 + 0.45 * (prep_duration > 14.0) + 0.25 * (delay_min > 8), 0.05, 0.85
-    )
+    delay_note_prob = np.clip(0.10 + 0.45 * (prep_duration > 14.0), 0.05, 0.85)
     use_delay_note = rng.random(n) < delay_note_prob
     normal_idx = rng.integers(0, len(_KITCHEN_NOTES_NORMAL), size=n)
     delayed_idx = rng.integers(0, len(_KITCHEN_NOTES_DELAYED), size=n)
@@ -524,8 +522,10 @@ def build_enriched_tables(
 
     p_order_id = order_ids[order_idx]
     p_rider_id = orders_enriched["rider_id"].to_numpy()[order_idx]
+    placed_ns = orders_enriched["order_placed_at"].astype("int64").to_numpy()
     start_ts = orders_enriched["picked_up_at"].astype("int64").to_numpy()
-    dur_ns = actual_min.astype(np.int64) * 60 * 1_000_000_000
+    delivered_ns = placed_ns + actual_min.astype(np.int64) * 60 * 1_000_000_000
+    dur_ns = np.maximum(delivered_ns - start_ts, 60 * 1_000_000_000)
     ping_ns = start_ts[order_idx] + (frac * dur_ns[order_idx]).astype(np.int64)
     ping_ts = pd.to_datetime(ping_ns, utc=False).tz_localize("UTC").tz_convert("Asia/Kolkata")
     # Convert from picked_up_at epoch nanoseconds directly with tz_localize(UTC) -> Asia/Kolkata
@@ -642,7 +642,7 @@ def build_enriched_tables(
     csat_series = pd.Series(csat_raw, dtype="Int8")
     csat_series = csat_series.mask(rng.random(m_tickets) < 0.40)
 
-    created_at = orders_enriched["picked_up_at"].iloc[t_idx].reset_index(
+    created_at = orders_enriched["order_placed_at"].iloc[t_idx].reset_index(
         drop=True
     ) + pd.to_timedelta(
         orders_enriched["actual_delivery_min"].iloc[t_idx].to_numpy()

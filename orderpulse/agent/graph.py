@@ -1,7 +1,9 @@
 """LangGraph resolution workflow: intake -> investigate -> retrieve -> decide -> guardrail -> execute."""
 
 import asyncio
+import hashlib
 import json
+import time
 import uuid
 from pathlib import Path
 from typing import cast
@@ -18,7 +20,7 @@ from orderpulse.agent.guardrails import (
 from orderpulse.agent.prompts import SYSTEM_PROMPT_V1, detect_language, wrap_customer_message
 from orderpulse.agent.state import AgentState
 from orderpulse.agent.tools import AgentToolkit
-from orderpulse.core.logging import get_logger, set_trace_id
+from orderpulse.core.logging import get_logger, mask_pii, set_trace_id
 from orderpulse.core.protocols import LLMClient
 from orderpulse.core.schemas import Message, PolicyChunk, ResolutionDecision, to_float, to_int
 
@@ -134,26 +136,31 @@ class ResolutionAgentGraph:
         timeline = state.get("timeline", {})
         refund_cnt = float(timeline.get("refund_count_30d", 0.0))  # type: ignore[arg-type]
 
-        query_parts = [msg.strip() or "proactive delay update"]
+        query_cues: list[str] = []
         if is_gold:
-            query_parts.append("Zomato Gold on-time guarantee cap")
+            query_cues.append("Zomato Gold on-time guarantee cap")
         if refund_cnt > 4.0:
-            query_parts.append("repeat claims fraud review")
+            query_cues.append("repeat claims fraud review")
         if float(state.get("order_value_inr", 0.0)) > 2500.0:
-            query_parts.append("high value order threshold")
+            query_cues.append("high value order threshold")
         if (
             bool(timeline.get("in_transit", False))
             and to_float(timeline.get("zone_density_60m"), 0.0) >= 8.0
         ):
-            query_parts.append("rider re-route zone congestion alert")
-        query = " ".join(query_parts)[:300]
+            query_cues.append("rider re-route zone congestion alert")
+        base_msg = (msg.strip() or "proactive delay update")[:220]
+        query = " ".join([*query_cues, base_msg])[:300]
 
-        chunks = await self.toolkit.search_zomato_policy_rag(
-            query=query,
-            k=5,
-            section=None,
-            is_gold=is_gold,
-        )
+        try:
+            chunks = await self.toolkit.search_zomato_policy_rag(
+                query=query,
+                k=5,
+                section=None,
+                is_gold=is_gold,
+            )
+        except Exception as exc:
+            _logger.warning("policy_retrieval_error_fallback", error=str(exc))
+            chunks = []
         return {
             "retrieved_clauses": [c.model_dump() for c in chunks],
             "step_count": int(state.get("step_count", 0)) + 1,
@@ -178,6 +185,8 @@ class ResolutionAgentGraph:
                 refund_count_30d=to_float(timeline.get("refund_count_30d"), 0.0),
                 zone_density_60m=to_float(timeline.get("zone_density_60m"), 0.0),
                 in_transit=bool(timeline.get("in_transit", False)),
+                retrieved_clauses=[PolicyChunk.model_validate(c) for c in clauses_raw],
+                confirmed_delivered=bool(timeline.get("confirmed_delivered", True)),
             )
             return {
                 "decision": fb.model_dump(),
@@ -185,10 +194,12 @@ class ResolutionAgentGraph:
                 "step_count": steps,
             }
 
+        safe_cust_msg = mask_pii(cust_msg)
+        safe_timeline = {k: (mask_pii(v) if isinstance(v, str) else v) for k, v in timeline.items()}
         context_payload = {
             "order_id": state["order_id"],
             "risk_prediction": risk,
-            "timeline": timeline,
+            "timeline": safe_timeline,
             "retrieved_clauses": clauses_raw,
             "in_transit": bool(timeline.get("in_transit", False)),
         }
@@ -198,7 +209,7 @@ class ResolutionAgentGraph:
                 role="user",
                 content=(
                     f"<tool_context>\n{json.dumps(context_payload, default=str)}\n</tool_context>\n"
-                    f"{wrap_customer_message(cust_msg)}"
+                    f"{wrap_customer_message(safe_cust_msg)}"
                 ),
             ),
         ]
@@ -215,6 +226,7 @@ class ResolutionAgentGraph:
                 refund_count_30d=to_float(timeline.get("refund_count_30d"), 0.0),
                 zone_density_60m=to_float(timeline.get("zone_density_60m"), 0.0),
                 in_transit=bool(timeline.get("in_transit", False)),
+                confirmed_delivered=bool(timeline.get("confirmed_delivered", True)),
             )
             flags = list(state.get("guardrail_flags", []))
             flags.append("empty_policy_retrieval_fallback")
@@ -226,7 +238,12 @@ class ResolutionAgentGraph:
             }
 
         last_err = ""
+        deadline = time.monotonic() + self.llm_timeout_seconds
         for attempt in range(2):
+            remaining_timeout = deadline - time.monotonic()
+            if remaining_timeout <= 0.05:
+                last_err = last_err or "LLM timeout budget exhausted"
+                break
             try:
                 resp = await asyncio.wait_for(
                     self.llm_client.complete(
@@ -234,7 +251,7 @@ class ResolutionAgentGraph:
                         tools=[],
                         response_model=ResolutionDecision,
                     ),
-                    timeout=self.llm_timeout_seconds,
+                    timeout=remaining_timeout,
                 )
                 retrieved_ids = {
                     str(c.get("clause_id", "")) for c in clauses_raw if c.get("clause_id")
@@ -248,7 +265,7 @@ class ResolutionAgentGraph:
                 }
             except (TimeoutError, ValueError, Exception) as exc:
                 last_err = str(exc)
-                if attempt == 0:
+                if attempt == 0 and (deadline - time.monotonic()) > 0.15:
                     messages.append(
                         Message(
                             role="user",
@@ -258,6 +275,8 @@ class ResolutionAgentGraph:
                             ),
                         )
                     )
+                else:
+                    break
 
         _logger.warning("llm_fallback_triggered", reason=last_err, order_id=state["order_id"])
         fb = deterministic_fallback(
@@ -270,6 +289,8 @@ class ResolutionAgentGraph:
             refund_count_30d=to_float(timeline.get("refund_count_30d"), 0.0),
             zone_density_60m=to_float(timeline.get("zone_density_60m"), 0.0),
             in_transit=bool(timeline.get("in_transit", False)),
+            retrieved_clauses=[PolicyChunk.model_validate(c) for c in clauses_raw],
+            confirmed_delivered=bool(timeline.get("confirmed_delivered", True)),
         )
         flags = list(state.get("guardrail_flags", []))
         flags.append("deterministic_fallback")
@@ -281,11 +302,34 @@ class ResolutionAgentGraph:
             "step_count": steps,
         }
 
+    @staticmethod
+    def _build_op_id(order_id: str, customer_id: str, message: str, idempotency_key: str) -> str:
+        """Build stable request-level operation identifier independent of per-request ``trace_id``."""
+        idem_raw = idempotency_key.strip()
+        if not idem_raw:
+            sig = f"{order_id}|{customer_id}|{message.strip().lower()}"
+            idem_raw = hashlib.sha256(sig.encode("utf-8")).hexdigest()[:12]
+        return f"{order_id}:{idem_raw}"
+
+    def _build_operation_id(self, state: AgentState) -> str:
+        """Build stable request-level idempotency key independent of per-request ``trace_id``."""
+        return self._build_op_id(
+            order_id=state["order_id"],
+            customer_id=str(state.get("customer_id", "")),
+            message=str(state.get("customer_message", "")),
+            idempotency_key=str(state.get("idempotency_key", "")),
+        )
+
     async def _node_guardrail(self, state: AgentState) -> dict[str, object]:
         """Enforce deterministic refund ceilings, order value limits, and text grounding."""
         raw_dec = ResolutionDecision.model_validate(state["decision"])
         clauses = [PolicyChunk.model_validate(c) for c in state.get("retrieved_clauses", [])]
         timeline = state.get("timeline", {})
+        op_id = self._build_operation_id(state)
+        is_same_op_retry = self.toolkit.store.get_committed_credit(op_id) is not None
+        prior_credit = (
+            0 if is_same_op_retry else self.toolkit.store.get_order_credit_total(state["order_id"])
+        )
         guarded, new_flags = apply_guardrails(
             decision=raw_dec,
             order_value_inr=float(state.get("order_value_inr", 380.0)),
@@ -296,6 +340,8 @@ class ResolutionAgentGraph:
             customer_message=state.get("customer_message", ""),
             delay_min=to_int(timeline.get("delay_min"), 0) if timeline else None,
             in_transit=bool(timeline.get("in_transit", False)),
+            prior_order_credit_inr=prior_credit,
+            confirmed_delivered=bool(timeline.get("confirmed_delivered", True)),
         )
         all_flags = list(dict.fromkeys([*state.get("guardrail_flags", []), *new_flags]))
         return {
@@ -308,7 +354,8 @@ class ResolutionAgentGraph:
         """Dispatch final approved decision idempotently and append audit log without dropping committed result."""
         dec = ResolutionDecision.model_validate(state["decision"])
         trace_id = str(state.get("trace_id", ""))
-        op_id = f"{state['order_id']}:{trace_id}" if trace_id else None
+        op_id = self._build_operation_id(state)
+        customer_id = str(state.get("customer_id", "")) or None
         res = await self.toolkit.execute_resolution_action(
             order_id=state["order_id"],
             action=dec.action,
@@ -318,10 +365,12 @@ class ResolutionAgentGraph:
             language=dec.language,
             reasoning_summary=dec.reasoning_summary,
             operation_id=op_id,
+            expected_customer_id=customer_id,
         )
         flags = list(state.get("guardrail_flags", []))
         try:
-            append_audit_log(
+            await asyncio.to_thread(
+                append_audit_log,
                 self.audit_log_path,
                 {
                     "trace_id": trace_id,
@@ -358,10 +407,39 @@ class ResolutionAgentGraph:
         channel: str,
         message: str,
         trace_id: str | None = None,
+        idempotency_key: str | None = None,
     ) -> AgentState:
-        """Execute full agent workflow for one customer or proactive order event."""
+        """Execute full agent workflow after validating order existence and caller ownership."""
+        ok, reason = self.toolkit.store.verify_order_ownership(order_id, customer_id)
+        if not ok:
+            if reason == "customer_ownership_mismatch":
+                raise PermissionError(f"Caller {customer_id} does not own order {order_id}")
+            raise LookupError(f"Unknown order_id: {order_id}")
+
+        resolved_trace = trace_id or f"tr_{uuid.uuid4().hex[:12]}"
+        op_id = self._build_op_id(order_id, customer_id, message, idempotency_key or "")
+        committed_op = self.toolkit.store.get_committed_operation(op_id)
+        if committed_op is not None:
+            replay_state: AgentState = {
+                "trace_id": resolved_trace,
+                "idempotency_key": idempotency_key or "",
+                "order_id": order_id,
+                "customer_id": customer_id,
+                "channel": channel,
+                "customer_message": message,
+                "step_count": 1,
+                "max_steps": self.max_steps,
+                "decision": dict(cast(dict[str, object], committed_op["decision"])),
+                "action_result": dict(cast(dict[str, object], committed_op["action_result"])),
+                "guardrail_flags": ["idempotent_operation_replayed"],
+                "injection_blocked": False,
+                "fallback_used": False,
+            }
+            return replay_state
+
         initial: AgentState = {
-            "trace_id": trace_id or f"tr_{uuid.uuid4().hex[:12]}",
+            "trace_id": resolved_trace,
+            "idempotency_key": idempotency_key or "",
             "order_id": order_id,
             "customer_id": customer_id,
             "channel": channel,

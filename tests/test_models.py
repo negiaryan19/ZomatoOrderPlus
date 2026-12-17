@@ -2,6 +2,7 @@
 
 from datetime import UTC, datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
@@ -27,16 +28,21 @@ from orderpulse.models.calibration import (
 from orderpulse.models.dataset import (
     TEXT_EMBEDDING_DIM,
     OrderDataset,
+    encode_texts_minilm,
     order_collate_fn,
     precompute_kitchen_note_embeddings,
 )
 from orderpulse.models.network import ModelArchConfig, OrderPulseNet
 from orderpulse.models.registry import ModelRegistry, OrderPulsePredictor
 from orderpulse.models.trainer import (
+    Checkpointer,
+    EarlyStopping,
     TrainConfig,
     Trainer,
+    _evaluate_predictions,
     predict_dataset,
     run_one_batch_overfit_test,
+    run_training_pipeline,
 )
 
 
@@ -282,4 +288,188 @@ def test_conformal_quantile_coverage_and_integrated_gradients(
     assert pred.delay_interval_low == pytest.approx(pred.predicted_delay_min - 4.2, abs=0.05)
     assert pred.delay_interval_high == pytest.approx(pred.predicted_delay_min + 4.2, abs=0.05)
     assert len(pred.top_drivers) == 3
-    assert any(d.endswith("m)") and ("+" in d or "-" in d) for d in pred.top_drivers)
+    assert all(d.endswith("m)") and ("+" in d or "-" in d) for d in pred.top_drivers)
+
+
+def test_bias_calibration_ist_timezone_and_numeric_version_sort(
+    sample_raw_csv: Path, tmp_path: Path
+) -> None:
+    """Verify calibration bias shift, UTC-vs-IST inference equivalence, and v10 > v2 version sort."""
+    rng = np.random.default_rng(99)
+    true_probs = rng.uniform(0.10, 0.90, size=2000)
+    labels = (rng.random(2000) < true_probs).astype(np.float32)
+    # Systematically offset logits (pos_weight shift) so temperature alone cannot fix calibration
+    shifted_logits = np.log(true_probs / (1.0 - true_probs)) * 2.0 + 1.8
+
+    scaler = TemperatureScaler()
+    temp = scaler.fit(shifted_logits, labels)
+    cal_probs = calibrate_logits(shifted_logits, temp, scaler.bias_value)
+    no_bias_probs = calibrate_logits(shifted_logits, temp, 0.0)
+    assert abs(scaler.bias_value) > 0.5
+    assert ece(cal_probs, labels) < ece(no_bias_probs, labels) * 0.5
+
+    _, pipeline, _ = _build_mini_features(sample_raw_csv)
+    vocab_sizes = {c: len(pipeline.cat_vocabs[c]) for c in CATEGORICAL_FEATURE_COLS}
+    arch = ModelArchConfig(vocab_sizes=vocab_sizes)
+    model = OrderPulseNet(arch)
+
+    reg = ModelRegistry(tmp_path / "models")
+    reg.save("v2", model, arch, {"mae": 3.0}, {"temperature": 1.1, "tau_star": 0.5}, pipeline)
+    reg.save(
+        "v10",
+        model,
+        arch,
+        {"mae": 2.4},
+        {"temperature": 1.4, "bias": -1.2, "tau_star": 0.45},
+        pipeline,
+    )
+    (tmp_path / "models" / ".v99.staging_abc").mkdir(parents=True, exist_ok=True)
+    assert reg.get_promoted_version() == "v10"
+
+    bundle = reg.load()
+    assert bundle.calibration_bias == pytest.approx(-1.2)
+
+    predictor = OrderPulsePredictor(bundle=bundle)
+    utc_dt = datetime(2026, 6, 15, 14, 0, tzinfo=UTC)
+    ist_dt = utc_dt.astimezone(ZoneInfo("Asia/Kolkata"))
+    pred_utc = predictor.predict_sync(
+        OrderFeatures(
+            order_id="ZMT-BLR-20260615-000888",
+            restaurant_id="RST-BLR-0001",
+            zone_id="BLR-ZONE-01",
+            order_placed_at=utc_dt,
+            distance_km=4.2,
+            weather="Sunny",
+            traffic_density="Medium",
+        )
+    )
+    pred_ist = predictor.predict_sync(
+        OrderFeatures(
+            order_id="ZMT-BLR-20260615-000888",
+            restaurant_id="RST-BLR-0001",
+            zone_id="BLR-ZONE-01",
+            order_placed_at=ist_dt,
+            distance_km=4.2,
+            weather="Sunny",
+            traffic_density="Medium",
+        )
+    )
+    assert pred_utc.predicted_delay_min == pytest.approx(pred_ist.predicted_delay_min, abs=1e-4)
+    assert pred_utc.sla_breach_probability == pytest.approx(
+        pred_ist.sla_breach_probability, abs=1e-4
+    )
+
+
+def test_trainer_helpers_and_full_training_pipeline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cover EarlyStopping, Checkpointer, _evaluate_predictions, SummaryWriter, and run_training_pipeline."""
+    from orderpulse.config import Settings
+    from orderpulse.data.dev_seed import generate_dev_orders_csv
+    from orderpulse.features.pipeline import run_data_pipeline
+
+    # EarlyStopping and Checkpointer state transitions
+    es = EarlyStopping(patience=2, min_delta=1e-3)
+    assert es.step(1.0) is False and es.counter == 0
+    assert es.step(1.0) is False and es.counter == 1
+    assert es.step(0.95) is False and es.counter == 0
+    assert es.step(0.96) is False and es.counter == 1
+    assert es.step(0.97) is True and es.should_stop is True
+
+    mini_model = OrderPulseNet(
+        ModelArchConfig(vocab_sizes={c: 2 for c in CATEGORICAL_FEATURE_COLS})
+    )
+    cp = Checkpointer()
+    assert cp.update(0.8, mini_model) is True
+    assert cp.update(0.9, mini_model) is False
+
+    # _evaluate_predictions when stormy_fest_mask is all False
+    rng = np.random.default_rng(7)
+    logits = rng.normal(0.0, 1.5, size=60).astype(np.float32)
+    y_cls = (rng.random(60) < 0.3).astype(np.float32)
+    delay_t = rng.uniform(0.0, 15.0, size=60).astype(np.float32)
+    delay_p = delay_t + rng.normal(0.0, 1.5, size=60).astype(np.float32)
+    eval_res = _evaluate_predictions(
+        val_logits=logits,
+        val_y_cls=y_cls,
+        test_delay_pred=delay_p,
+        test_logits=logits,
+        test_y_reg=delay_t,
+        test_y_cls=y_cls,
+        stormy_fest_mask=np.zeros(60, dtype=bool),
+    )
+    assert eval_res.stormy_festival_mae == pytest.approx(eval_res.mae)
+
+    # Full run_training_pipeline with offline deterministic note encoder and 1-epoch sweeps
+    raw_csv = generate_dev_orders_csv(tmp_path / "orders_base.csv", n_rows=320, seed=19)
+    processed_dir = tmp_path / "processed"
+    models_dir = tmp_path / "models"
+    reports_dir = tmp_path / "reports"
+    cfg = Settings(
+        project_root=tmp_path,
+        raw_orders_path=raw_csv,
+        processed_dir=processed_dir,
+        models_dir=models_dir,
+        reports_dir=reports_dir,
+        random_seed=19,
+        model_version="v3",
+    )
+    run_data_pipeline(cfg)
+
+    def _stub_encode(notes: list[str], model_name: str = "") -> np.ndarray:
+        _ = model_name
+        vecs = np.full(
+            (len(notes), TEXT_EMBEDDING_DIM), 1.0 / np.sqrt(TEXT_EMBEDDING_DIM), dtype=np.float32
+        )
+        return vecs
+
+    monkeypatch.setattr("orderpulse.models.dataset.encode_texts_minilm", _stub_encode)
+    orig_train_cfg = TrainConfig
+    monkeypatch.setattr(
+        "orderpulse.models.trainer.TrainConfig",
+        lambda **kw: orig_train_cfg(**{**kw, "epochs": 1}),
+    )
+
+    promoted = run_training_pipeline(cfg)
+    assert float(str(promoted["mae"])) >= 0.0
+    assert (reports_dir / "week2_experiments.csv").exists()
+    assert (reports_dir / "week2_history.json").exists()
+    assert (models_dir / "v3" / "calibration.json").exists()
+    assert (models_dir / "promoted.json").exists()
+    assert (tmp_path / "runs" / "v3").exists()
+    loaded_bundle = ModelRegistry(models_dir).load()
+    assert loaded_bundle.version == "v3"
+
+
+def test_encode_texts_minilm_empty_and_dedup_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cover encode_texts_minilm empty input short-circuit, local-cache fallback, and dedup."""
+    assert encode_texts_minilm([]).shape == (0, TEXT_EMBEDDING_DIM)
+
+    encoded_calls: list[list[str]] = []
+    init_kwargs: list[dict[str, object]] = []
+
+    class _MockMiniLM:
+        def __init__(self, model_name: str, **kwargs: object) -> None:
+            init_kwargs.append({"model_name": model_name, **kwargs})
+            if kwargs.get("local_files_only"):
+                raise OSError("not cached locally")
+
+        def encode(self, texts: list[str], **kwargs: object) -> np.ndarray:
+            _ = kwargs
+            encoded_calls.append(list(texts))
+            out = np.zeros((len(texts), TEXT_EMBEDDING_DIM), dtype=np.float32)
+            for idx in range(len(texts)):
+                out[idx, idx] = 1.0
+            return out
+
+    monkeypatch.setattr("sentence_transformers.SentenceTransformer", _MockMiniLM)
+    mats = encode_texts_minilm(["delayed prep", "fresh order", "delayed prep"])
+    assert len(init_kwargs) == 2
+    assert init_kwargs[0].get("local_files_only") is True
+    assert "local_files_only" not in init_kwargs[1]
+    assert mats.shape == (3, TEXT_EMBEDDING_DIM)
+    assert encoded_calls == [["delayed prep", "fresh order"]]
+    assert np.allclose(mats[0], mats[2])
+    assert not np.allclose(mats[0], mats[1])
