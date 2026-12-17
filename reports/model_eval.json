@@ -1,30 +1,30 @@
 {
   "metrics": {
-    "mae": 2.688,
-    "rmse": 5.1167,
-    "pr_auc": 0.9571,
-    "f1": 0.8503,
-    "ece_raw": 0.0344,
-    "ece_calibrated": 0.0357,
-    "stormy_festival_mae": 2.688,
-    "best_baseline_mae": 3.461,
-    "mae_improvement_vs_baseline_pct": 22.34,
-    "tau_star": 0.22,
-    "test_savings_per_1k_inr": 27991.06,
-    "test_baseline_cost_1k_inr": 49010.51,
-    "conformal_q90_min": 4.4729,
-    "conformal_test_coverage_90": 0.8913
+    "mae": 2.5643,
+    "rmse": 5.0447,
+    "pr_auc": 0.9478,
+    "f1": 0.8266,
+    "ece_raw": 0.0325,
+    "ece_calibrated": 0.0116,
+    "stormy_festival_mae": 2.6003,
+    "best_baseline_mae": 3.3557,
+    "mae_improvement_vs_baseline_pct": 23.58,
+    "tau_star": 0.17,
+    "test_savings_per_1k_inr": 23271.48,
+    "test_baseline_cost_1k_inr": 41782.52,
+    "conformal_q90_min": 4.3418,
+    "conformal_test_coverage_90": 0.9014
   },
-  "festival_mae": 2.688,
-  "conformal_q90": 4.4729,
-  "conformal_test_coverage": 0.8913,
+  "festival_mae": 2.6511,
+  "conformal_q90": 4.3418,
+  "conformal_test_coverage": 0.9014,
   "psi": {
     "distance_km": 0.0007,
     "kitchen_load_30m": 0.0,
     "zone_density_60m": 0.0002,
     "order_value_inr": 0.0039
   },
-  "savings_per_1k": 27991.06,
-  "savings_low_1k": 13797.24,
-  "savings_high_1k": 42184.89
+  "savings_per_1k": 23271.48,
+  "savings_low_1k": 11335.94,
+  "savings_high_1k": 35207.03
 }

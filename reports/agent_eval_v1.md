@@ -156,8 +156,7 @@
     "reasoning_summary": "Deterministic fallback delay credit within tier cap."
   },
   "flags": [
-    "deterministic_fallback",
-    "unretrieved_clause_stripped"
+    "deterministic_fallback"
   ]
 }
 ```
