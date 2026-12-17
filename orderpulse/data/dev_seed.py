@@ -145,7 +145,7 @@ def generate_dev_orders_csv(
     )
     vehicle_vals = rng.choice(vehicles, size=n_rows, p=vehicle_probs)
     mult_deliv_num = rng.choice([0, 1, 2, 3], size=n_rows, p=[0.42, 0.40, 0.14, 0.04])
-    is_fest_bool = (day_offsets >= 22) | (rng.random(n_rows) < 0.06)
+    is_fest_bool = (day_offsets % 8 == 5) | (rng.random(n_rows) < 0.06)
     festival_vals = np.where(is_fest_bool, "Yes ", "No ")
 
     rider_ids = [
@@ -210,16 +210,16 @@ def generate_dev_orders_csv(
     age_str = [str(int(a)) for a in ages]
     rating_str = [f"{r:.1f}" for r in ratings]
     mult_str = [str(int(m)) for m in mult_deliv_num]
-    for idx in rng.choice(n_rows, size=250, replace=False):
+    for idx in rng.choice(n_rows, size=min(250, n_rows), replace=False):
         age_str[idx] = "NaN "
-    for idx in rng.choice(n_rows, size=250, replace=False):
+    for idx in rng.choice(n_rows, size=min(250, n_rows), replace=False):
         rating_str[idx] = "NaN "
-    for idx in rng.choice(n_rows, size=120, replace=False):
+    for idx in rng.choice(n_rows, size=min(120, n_rows), replace=False):
         mult_str[idx] = "NaN "
 
     # Negative coords inside India bbox + 10 invalid zero coords
     rest_lat_out = rest_lat.copy()
-    neg_idx = rng.choice(n_rows, size=40, replace=False)
+    neg_idx = rng.choice(n_rows, size=min(40, n_rows), replace=False)
     rest_lat_out[neg_idx] = -rest_lat_out[neg_idx]
     rest_lat_out[0] = 0.0
 
@@ -256,7 +256,7 @@ def generate_dev_orders_csv(
 if __name__ == "__main__":
     cfg = get_settings()
     configure_logging(cfg.log_level)
-    force = "--force" in sys.argv[1:]
+    force = "--force" in sys.argv[1:] or "--overwrite" in sys.argv[1:]
     generate_dev_orders_csv(
         cfg.resolve_path(cfg.raw_orders_path),
         seed=cfg.random_seed,
