@@ -606,7 +606,8 @@ def run_training_pipeline(settings: Settings | None = None) -> dict[str, object]
         patience=5,
     )
     final_model = OrderPulseNet(base_arch)
-    tb_dir = cfg.resolve_path(Path("runs")) / cfg.model_version
+    target_version = cfg.model_version.strip() or "v1"
+    tb_dir = cfg.resolve_path(Path("runs")) / target_version
     trainer = Trainer(final_model, final_cfg, log_dir=tb_dir)
     trainer.fit(train_loader, val_loader)
 
@@ -654,14 +655,14 @@ def run_training_pipeline(settings: Settings | None = None) -> dict[str, object]
 
     registry = ModelRegistry(models_dir)
     registry.save(
-        version=cfg.model_version,
+        version=target_version,
         model=final_model,
         arch=base_arch,
         metrics=promoted_metrics,
         calibration=calibration_payload,
         pipeline=pipeline,
     )
-    registry.promote(cfg.model_version)
+    registry.promote(target_version)
 
     exp_df = pd.DataFrame(experiments)
     exp_df.to_csv(reports_dir / "week2_experiments.csv", index=False)

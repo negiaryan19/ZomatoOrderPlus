@@ -6,6 +6,17 @@ from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
+def _default_project_root() -> Path:
+    """Resolve repository/runtime root cleanly for both editable and installed packages."""
+    pkg_root = Path(__file__).resolve().parent.parent
+    if (pkg_root / "data" / "policies").exists():
+        return pkg_root
+    cwd = Path.cwd()
+    if (cwd / "data" / "policies").exists():
+        return cwd
+    return pkg_root
+
+
 class Settings(BaseSettings):
     """Application settings for the OrderPulse pipeline, model, agent, and API.
 
@@ -38,7 +49,7 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    project_root: Path = Field(default_factory=lambda: Path(__file__).resolve().parent.parent)
+    project_root: Path = Field(default_factory=_default_project_root)
     raw_orders_path: Path = Path("data/raw/orders_base.csv")
     policies_dir: Path = Path("data/policies")
     processed_dir: Path = Path("data/processed")
@@ -55,9 +66,11 @@ class Settings(BaseSettings):
     llm_base_url: str = "http://localhost:11434/v1"
     embedding_model_name: str = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 
-    model_version: str = "v1"
+    model_version: str = ""
     agent_timeout_seconds: float = 2.5
     api_rate_limit_per_min: int = 60
+    api_auth_token: str = "orderpulse-local-dev-token"
+    allow_synthetic_orders: bool = False
     app_env: str = "development"
     log_level: str = "INFO"
 
