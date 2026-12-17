@@ -2,6 +2,7 @@
 
 from datetime import UTC, datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
@@ -282,4 +283,73 @@ def test_conformal_quantile_coverage_and_integrated_gradients(
     assert pred.delay_interval_low == pytest.approx(pred.predicted_delay_min - 4.2, abs=0.05)
     assert pred.delay_interval_high == pytest.approx(pred.predicted_delay_min + 4.2, abs=0.05)
     assert len(pred.top_drivers) == 3
-    assert any(d.endswith("m)") and ("+" in d or "-" in d) for d in pred.top_drivers)
+    assert all(d.endswith("m)") and ("+" in d or "-" in d) for d in pred.top_drivers)
+
+
+def test_bias_calibration_ist_timezone_and_numeric_version_sort(
+    sample_raw_csv: Path, tmp_path: Path
+) -> None:
+    """Verify calibration bias shift, UTC-vs-IST inference equivalence, and v10 > v2 version sort."""
+    rng = np.random.default_rng(99)
+    true_probs = rng.uniform(0.10, 0.90, size=2000)
+    labels = (rng.random(2000) < true_probs).astype(np.float32)
+    # Systematically offset logits (pos_weight shift) so temperature alone cannot fix calibration
+    shifted_logits = np.log(true_probs / (1.0 - true_probs)) * 2.0 + 1.8
+
+    scaler = TemperatureScaler()
+    temp = scaler.fit(shifted_logits, labels)
+    cal_probs = calibrate_logits(shifted_logits, temp, scaler.bias_value)
+    no_bias_probs = calibrate_logits(shifted_logits, temp, 0.0)
+    assert abs(scaler.bias_value) > 0.5
+    assert ece(cal_probs, labels) < ece(no_bias_probs, labels) * 0.5
+
+    _, pipeline, _ = _build_mini_features(sample_raw_csv)
+    vocab_sizes = {c: len(pipeline.cat_vocabs[c]) for c in CATEGORICAL_FEATURE_COLS}
+    arch = ModelArchConfig(vocab_sizes=vocab_sizes)
+    model = OrderPulseNet(arch)
+
+    reg = ModelRegistry(tmp_path / "models")
+    reg.save("v2", model, arch, {"mae": 3.0}, {"temperature": 1.1, "tau_star": 0.5}, pipeline)
+    reg.save(
+        "v10",
+        model,
+        arch,
+        {"mae": 2.4},
+        {"temperature": 1.4, "bias": -1.2, "tau_star": 0.45},
+        pipeline,
+    )
+    (tmp_path / "models" / ".v99.staging_abc").mkdir(parents=True, exist_ok=True)
+    assert reg.get_promoted_version() == "v10"
+
+    bundle = reg.load()
+    assert bundle.calibration_bias == pytest.approx(-1.2)
+
+    predictor = OrderPulsePredictor(bundle=bundle)
+    utc_dt = datetime(2026, 6, 15, 14, 0, tzinfo=UTC)
+    ist_dt = utc_dt.astimezone(ZoneInfo("Asia/Kolkata"))
+    pred_utc = predictor.predict_sync(
+        OrderFeatures(
+            order_id="ZMT-BLR-20260615-000888",
+            restaurant_id="RST-BLR-0001",
+            zone_id="BLR-ZONE-01",
+            order_placed_at=utc_dt,
+            distance_km=4.2,
+            weather="Sunny",
+            traffic_density="Medium",
+        )
+    )
+    pred_ist = predictor.predict_sync(
+        OrderFeatures(
+            order_id="ZMT-BLR-20260615-000888",
+            restaurant_id="RST-BLR-0001",
+            zone_id="BLR-ZONE-01",
+            order_placed_at=ist_dt,
+            distance_km=4.2,
+            weather="Sunny",
+            traffic_density="Medium",
+        )
+    )
+    assert pred_utc.predicted_delay_min == pytest.approx(pred_ist.predicted_delay_min, abs=1e-4)
+    assert pred_utc.sla_breach_probability == pytest.approx(
+        pred_ist.sla_breach_probability, abs=1e-4
+    )

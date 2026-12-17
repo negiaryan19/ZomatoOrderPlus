@@ -3,6 +3,7 @@
 import asyncio
 import json
 import pickle
+import re
 import shutil
 import threading
 import time
@@ -11,6 +12,7 @@ from collections import OrderedDict
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Literal, cast
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import torch
@@ -28,6 +30,15 @@ from orderpulse.models.dataset import TEXT_EMBEDDING_DIM
 from orderpulse.models.network import ModelArchConfig, OrderPulseNet
 
 _logger = get_logger("orderpulse.models.registry")
+_IST_TZ = ZoneInfo("Asia/Kolkata")
+
+
+def _version_sort_key(ver_name: str) -> tuple[int, int, str]:
+    """Order numeric version tags naturally (``v2`` < ``v10``) ahead of custom tags."""
+    match = re.fullmatch(r"v(\d+)", ver_name)
+    if match:
+        return (1, int(match.group(1)), ver_name)
+    return (0, 0, ver_name)
 
 
 @dataclass(frozen=True)
@@ -43,6 +54,7 @@ class LoadedModelBundle:
     metrics: dict[str, object]
     conformal_q90: float | None = None
     conformal_coverage: float = 0.90
+    calibration_bias: float = 0.0
 
 
 class ModelRegistry:
@@ -146,7 +158,10 @@ class ModelRegistry:
         if promoted_path.exists():
             data = json.loads(promoted_path.read_text(encoding="utf-8"))
             return str(data["version"])
-        versions = sorted(p.name for p in self.models_dir.iterdir() if p.is_dir())
+        versions = sorted(
+            (p.name for p in self.models_dir.iterdir() if p.is_dir() and not p.name.startswith(".")),
+            key=_version_sort_key,
+        )
         if not versions:
             raise FileNotFoundError(f"No model versions found in {self.models_dir}")
         return versions[-1]
@@ -189,6 +204,7 @@ class ModelRegistry:
             metrics=metrics,
             conformal_q90=None if q90_raw is None else float(q90_raw),
             conformal_coverage=float(calibration.get("conformal_coverage", 0.90)),
+            calibration_bias=float(calibration.get("bias", 0.0)),
         )
 
 
@@ -282,7 +298,12 @@ class OrderPulsePredictor:
         ):
             dense_raw = np.asarray(order.dense_features, dtype=np.float32)
         else:
-            ts = order.order_placed_at
+            raw_ts = order.order_placed_at
+            ts = (
+                raw_ts.astimezone(_IST_TZ)
+                if raw_ts.tzinfo is not None
+                else raw_ts.replace(tzinfo=_IST_TZ)
+            )
             hour = ts.hour + ts.minute / 60.0
             dow = ts.weekday()
             traffic_ord = {"Low": 0.0, "Medium": 1.0, "High": 2.0, "Jam": 3.0}.get(
@@ -371,22 +392,19 @@ class OrderPulsePredictor:
             pred_delay = float(delay_pred.item())
 
         ig_signed = self._integrated_gradients_dense(cat_tensors, dense_np, text_np, steps=8)
-        top_idx = np.argsort(np.abs(ig_signed))[::-1][:4]
+        top_idx = np.argsort(np.abs(ig_signed))[::-1][:3]
         drivers = [
-            f"weather={order.weather}",
-            f"traffic={order.traffic_density}",
+            f"{DENSE_FEATURE_COLS[int(idx)]}={float(dense_raw[int(idx)]):.2f} ({float(ig_signed[int(idx)]):+.2f}m)"
+            for idx in top_idx
         ]
-        for idx in top_idx:
-            i = int(idx)
-            col_name = DENSE_FEATURE_COLS[i]
-            if col_name not in {"traffic_ord", "is_stormy_or_fog"}:
-                drivers.append(
-                    f"{col_name}={float(dense_raw[i]):.2f} ({float(ig_signed[i]):+.2f}m)"
-                )
-            if len(drivers) >= 3:
-                break
 
-        prob = float(calibrate_logits(np.array([raw_logit]), self.bundle.temperature)[0])
+        prob = float(
+            calibrate_logits(
+                np.array([raw_logit]),
+                self.bundle.temperature,
+                self.bundle.calibration_bias,
+            )[0]
+        )
         risk_band: str = "HIGH" if prob >= 0.60 else ("MEDIUM" if prob >= 0.30 else "LOW")
         interval_low: float | None = None
         interval_high: float | None = None

@@ -8,7 +8,13 @@ import matplotlib
 import numpy as np
 import pandas as pd
 from numpy.typing import NDArray
-from sklearn.metrics import precision_recall_curve
+from sklearn.metrics import (
+    average_precision_score,
+    f1_score,
+    mean_absolute_error,
+    precision_recall_curve,
+    root_mean_squared_error,
+)
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -21,6 +27,7 @@ from orderpulse.models.calibration import (
     calibrate_logits,
     conformal_interval_coverage,
     cost_optimal_threshold,
+    ece,
     evaluate_cost_at_threshold,
 )
 from orderpulse.models.dataset import (
@@ -122,7 +129,7 @@ def run_model_evaluation(settings: Settings | None = None) -> dict[str, object]:
         model_name=cfg.embedding_model_name,
     )
 
-    bundle = ModelRegistry(models_dir).load()
+    bundle = ModelRegistry(models_dir).load(cfg.model_version.strip() or None)
     train_df = features.loc[features["split"] == "train"].reset_index(drop=True)
     test_mask = (features["split"] == "test").to_numpy()
     test_df = features.loc[test_mask].reset_index(drop=True)
@@ -136,7 +143,29 @@ def run_model_evaluation(settings: Settings | None = None) -> dict[str, object]:
 
     te_reg, te_logits, te_y_reg, te_y_cls = predict_dataset(bundle.model, test_loader)
     raw_probs = calibrate_logits(te_logits, 1.0)
-    cal_probs = calibrate_logits(te_logits, bundle.temperature)
+    cal_probs = calibrate_logits(te_logits, bundle.temperature, bundle.calibration_bias)
+    preds_bin = (cal_probs >= bundle.optimal_threshold).astype(np.int32)
+    recomputed_mae = float(mean_absolute_error(te_y_reg, te_reg))
+    recomputed_rmse = float(root_mean_squared_error(te_y_reg, te_reg))
+    recomputed_pr_auc = float(average_precision_score(te_y_cls, cal_probs))
+    recomputed_f1 = float(f1_score(te_y_cls, preds_bin, zero_division=0))
+    recomputed_ece_raw = ece(raw_probs, te_y_cls)
+    recomputed_ece_cal = ece(cal_probs, te_y_cls)
+    current_metrics: dict[str, object] = dict(bundle.metrics)
+    current_metrics.update(
+        {
+            "mae": round(recomputed_mae, 4),
+            "rmse": round(recomputed_rmse, 4),
+            "pr_auc": round(recomputed_pr_auc, 4),
+            "f1": round(recomputed_f1, 4),
+            "ece_raw": round(recomputed_ece_raw, 4),
+            "ece_calibrated": round(recomputed_ece_cal, 4),
+        }
+    )
+    best_baseline_raw = current_metrics.get("best_baseline_mae")
+    if isinstance(best_baseline_raw, int | float) and not isinstance(best_baseline_raw, bool):
+        imp_pct = (1.0 - recomputed_mae / max(float(best_baseline_raw), 1e-6)) * 100.0
+        current_metrics["mae_improvement_vs_baseline_pct"] = round(imp_pct, 2)
     cost_curve_res = cost_optimal_threshold(cal_probs, te_y_cls)
     test_cost_1k, test_base_1k, test_savings_1k = evaluate_cost_at_threshold(
         cal_probs, te_y_cls, threshold=bundle.optimal_threshold
@@ -158,7 +187,7 @@ def run_model_evaluation(settings: Settings | None = None) -> dict[str, object]:
     ax.plot(rec, prec, lw=2)
     ax.set_xlabel("Recall")
     ax.set_ylabel("Precision")
-    ax.set_title(f"Precision-Recall Curve (PR-AUC = {bundle.metrics.get('pr_auc')})")
+    ax.set_title(f"Precision-Recall Curve (PR-AUC = {current_metrics.get('pr_auc')})")
     plt.tight_layout()
     plt.savefig(fig_dir / "week2_pr_curve.png", dpi=150)
     plt.close(fig)
@@ -239,10 +268,10 @@ def run_model_evaluation(settings: Settings | None = None) -> dict[str, object]:
     week2_md = f"""# Week 2 Report — PyTorch Deep Learning, Calibration & Model Registry
 
 ## 1. Promoted Model Summary (`artifacts/models/{bundle.version}/`)
-- **Delay MAE:** {bundle.metrics.get("mae")} min (Best baseline: {bundle.metrics.get("best_baseline_mae")} min; improvement: **{bundle.metrics.get("mae_improvement_vs_baseline_pct")}%**)
-- **Delay RMSE:** {bundle.metrics.get("rmse")} min
-- **SLA Breach PR-AUC / F1:** {bundle.metrics.get("pr_auc")} / {bundle.metrics.get("f1")}
-- **Calibration (Temperature Scaling `T = {bundle.temperature:.4f}`):** ECE reduced from `{bundle.metrics.get("ece_raw")}` -> **`{bundle.metrics.get("ece_calibrated")}`**
+- **Delay MAE:** {current_metrics.get("mae")} min (Best baseline: {current_metrics.get("best_baseline_mae")} min; improvement: **{current_metrics.get("mae_improvement_vs_baseline_pct")}%**)
+- **Delay RMSE:** {current_metrics.get("rmse")} min
+- **SLA Breach PR-AUC / F1:** {current_metrics.get("pr_auc")} / {current_metrics.get("f1")}
+- **Calibration (Temperature Scaling `T = {bundle.temperature:.4f}`, `b = {bundle.calibration_bias:+.4f}`):** ECE reduced from `{current_metrics.get("ece_raw")}` -> **`{current_metrics.get("ece_calibrated")}`**
 - **Festival Slice MAE:** {festival_mae:.3f} min
 - **Split Conformal 90% Interval Half-Width (`q_hat`):** {f"+/- {bundle.conformal_q90:.2f} min (empirical test coverage: {conformal_cov * 100:.1f}%)" if bundle.conformal_q90 is not None and conformal_cov is not None else "N/A"}
 - **Cost-Optimal Threshold (`tau*`):** `{bundle.optimal_threshold}` -> Expected Savings: **₹{test_savings_1k:.2f} per 1,000 orders** (Baseline: ₹{test_base_1k:.2f}, Optimal: ₹{test_cost_1k:.2f})
@@ -261,7 +290,7 @@ def run_model_evaluation(settings: Settings | None = None) -> dict[str, object]:
     (reports_dir / "week2.md").write_text(week2_md, encoding="utf-8")
 
     summary: dict[str, object] = {
-        "metrics": bundle.metrics,
+        "metrics": current_metrics,
         "festival_mae": round(festival_mae, 4),
         "conformal_q90": bundle.conformal_q90,
         "conformal_test_coverage": round(conformal_cov, 4) if conformal_cov is not None else None,
