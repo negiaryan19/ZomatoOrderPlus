@@ -376,7 +376,9 @@ def test_trainer_helpers_and_full_training_pipeline(
     assert es.step(0.96) is False and es.counter == 1
     assert es.step(0.97) is True and es.should_stop is True
 
-    mini_model = OrderPulseNet(ModelArchConfig(vocab_sizes={c: 2 for c in CATEGORICAL_FEATURE_COLS}))
+    mini_model = OrderPulseNet(
+        ModelArchConfig(vocab_sizes={c: 2 for c in CATEGORICAL_FEATURE_COLS})
+    )
     cp = Checkpointer()
     assert cp.update(0.8, mini_model) is True
     assert cp.update(0.9, mini_model) is False
@@ -416,7 +418,9 @@ def test_trainer_helpers_and_full_training_pipeline(
 
     def _stub_encode(notes: list[str], model_name: str = "") -> np.ndarray:
         _ = model_name
-        vecs = np.full((len(notes), TEXT_EMBEDDING_DIM), 1.0 / np.sqrt(TEXT_EMBEDDING_DIM), dtype=np.float32)
+        vecs = np.full(
+            (len(notes), TEXT_EMBEDDING_DIM), 1.0 / np.sqrt(TEXT_EMBEDDING_DIM), dtype=np.float32
+        )
         return vecs
 
     monkeypatch.setattr("orderpulse.models.dataset.encode_texts_minilm", _stub_encode)

@@ -159,7 +159,11 @@ class ModelRegistry:
             data = json.loads(promoted_path.read_text(encoding="utf-8"))
             return str(data["version"])
         versions = sorted(
-            (p.name for p in self.models_dir.iterdir() if p.is_dir() and not p.name.startswith(".")),
+            (
+                p.name
+                for p in self.models_dir.iterdir()
+                if p.is_dir() and not p.name.startswith(".")
+            ),
             key=_version_sort_key,
         )
         if not versions:

@@ -107,10 +107,13 @@ def _build_note_cache(processed_dir: object) -> dict[str, np.ndarray]:
             emb_rows=len(embs_df),
         )
         return {}
-    if "order_id" in embs_df.columns and not (
-        features_meta["order_id"].astype(str).reset_index(drop=True)
-        == embs_df["order_id"].astype(str).reset_index(drop=True)
-    ).all():
+    if (
+        "order_id" in embs_df.columns
+        and not (
+            features_meta["order_id"].astype(str).reset_index(drop=True)
+            == embs_df["order_id"].astype(str).reset_index(drop=True)
+        ).all()
+    ):
         _logger.warning("misaligned_note_embeddings_ignored", rows=len(features_meta))
         return {}
 

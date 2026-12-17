@@ -319,13 +319,19 @@ def test_festival_distribution_delivery_timestamps_and_pipeline_na(tmp_path: Pat
     ping_max_by_order = enriched.rider_pings.groupby("order_id")["ping_ts"].max()
     sample_oid = str(t_ord.name)
     if sample_oid in ping_max_by_order.index:
-        ride_min = (t_ord["order_placed_at"] + datetime.timedelta(minutes=int(t_ord["actual_delivery_min"])) - t_ord["picked_up_at"]).total_seconds() / 60.0
+        ride_min = (
+            t_ord["order_placed_at"]
+            + datetime.timedelta(minutes=int(t_ord["actual_delivery_min"]))
+            - t_ord["picked_up_at"]
+        ).total_seconds() / 60.0
         if ride_min >= 1.0:
             assert ping_max_by_order[sample_oid] <= min_ticket_ts
 
     # Missing city/weather values must fall back to "unknown" rather than literal "<NA>" or "None"
     na_df = features.iloc[:4].copy()
-    na_df["city"] = pd.Series([pd.NA, None, "Bengaluru", "Mumbai"], index=na_df.index, dtype="object")
+    na_df["city"] = pd.Series(
+        [pd.NA, None, "Bengaluru", "Mumbai"], index=na_df.index, dtype="object"
+    )
     na_df["weather"] = pd.Categorical([None, "Sunny", None, "Rainy"])
     pipeline = FeaturePipeline().fit(na_df)
     grp_keys = set(pipeline.group_medians[DENSE_FEATURE_COLS[0]].keys())

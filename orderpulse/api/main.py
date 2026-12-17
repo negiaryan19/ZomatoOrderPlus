@@ -63,11 +63,7 @@ class SlidingWindowRateLimiter:
             dq = self._hits.get(client_key)
             if dq is None:
                 if len(self._hits) >= self.max_clients:
-                    stale = [
-                        k
-                        for k, q in self._hits.items()
-                        if not q or (now - q[-1] > 60.0)
-                    ]
+                    stale = [k for k, q in self._hits.items() if not q or (now - q[-1] > 60.0)]
                     for k in stale:
                         del self._hits[k]
                     if len(self._hits) >= self.max_clients:

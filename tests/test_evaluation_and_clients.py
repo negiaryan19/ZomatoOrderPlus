@@ -596,9 +596,7 @@ def test_model_and_agent_evaluations_and_dashboard_actions(
 
     def _stub_encode(notes: list[str], model_name: str = "") -> np.ndarray:
         _ = model_name
-        return np.full(
-            (len(notes), 384), 1.0 / np.sqrt(384), dtype=np.float32
-        )
+        return np.full((len(notes), 384), 1.0 / np.sqrt(384), dtype=np.float32)
 
     monkeypatch.setattr("orderpulse.models.dataset.encode_texts_minilm", _stub_encode)
     with patch("orderpulse.rag.retriever.PolicyEmbedder", _HashEmbedder):
