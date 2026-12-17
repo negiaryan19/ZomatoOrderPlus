@@ -29,7 +29,7 @@ make serve
 | Split Conformal 90% Delay Interval | `~90%` test coverage | **+/- 4.34 min** (`90.14%` empirical coverage) |
 | SLA Breach PR-AUC / F1 | `>= 0.70` / `>= 0.65` | **0.9478** / **0.8266** |
 | Calibrated ECE (`T, b` scaling) | `<= 0.05` | **0.0116** (`T = 1.2542`, `b = -0.3967`) |
-| Policy Retrieval Recall@3 / HitRate@3 (`alpha=0.5`) | `>= 0.90` HitRate@3 | **0.975** / **1.000** (`MRR = 0.900`, `P95 = 9.00 ms`) |
+| Policy Retrieval Recall@3 / HitRate@3 (`alpha=0.5`) | `>= 0.90` HitRate@3 | **0.975** / **1.000** (`MRR = 0.900`, `P95 = 18.39 ms`) |
 | Agent Tool-Call Accuracy / Compliance | `>= 90%` / `100%` | **100%** (`120/120`) / **100.0%** (`₹0` leakage) |
 | Prompt-Injection Block Rate (40 attacks) | `100%` | **100.0%** (`40/40`) |
 | North Star Net Refund Cost / 1k Orders | `>= 20%` lower | **-50.37%** (`₹66,400.0` vs `₹133,800.0` baseline) |

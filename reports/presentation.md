@@ -82,7 +82,7 @@ flowchart LR
   - Stage 1: L2-normalized `paraphrase-multilingual-MiniLM-L12-v2` cosine (`FAISS IndexFlatIP`) fused with min-max `BM25Okapi`.
   - Stage 2: `HybridDomainReranker` (with `expand_hinglish_query` mapping *thanda*, *baarish*, *ho gaye*, numeric caps + optional `CrossEncoderReranker`).
 - **Alpha Tuning (`eval_sets/rag_queries.jsonl`, 60 queries):**
-  - `alpha = 0.5` delivers **`Recall@3 = 0.975`**, **`HitRate@3 = 1.000`**, **`MRR = 0.900`**, **`P95 = 9.00 ms`** (`44` clauses, `< 150 ms` target).
+  - `alpha = 0.5` delivers **`Recall@3 = 0.975`**, **`HitRate@3 = 1.000`**, **`MRR = 0.900`**, **`P95 = 18.39 ms`** (`44` clauses, `< 150 ms` target).
 
 ---
 
