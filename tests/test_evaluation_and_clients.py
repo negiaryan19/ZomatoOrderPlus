@@ -1,6 +1,9 @@
 """Tests for dev_seed, OpenAI/Ollama HTTP client, evaluation suites, and DI container."""
 
 import json
+import pickle
+import re
+import zlib
 from pathlib import Path
 from unittest.mock import patch
 
@@ -24,9 +27,10 @@ from orderpulse.core.schemas import Message, PolicyChunk, ResolutionDecision
 from orderpulse.data.dev_seed import generate_dev_orders_csv
 from orderpulse.data.enrich import build_enriched_tables
 from orderpulse.data.loaders import load_raw_orders
+from orderpulse.evaluation.agent_eval import run_agent_evaluation
 from orderpulse.evaluation.eval_data_builder import build_eval_sets
 from orderpulse.evaluation.load_test import run_load_test
-from orderpulse.evaluation.model_eval import compute_psi
+from orderpulse.evaluation.model_eval import compute_psi, run_model_evaluation
 from orderpulse.evaluation.ops_snapshot import (
     compute_zone_risk_summary,
     load_eval_reports,
@@ -499,3 +503,191 @@ def test_deps_promoted_default_and_note_cache_alignment(tmp_path: Path) -> None:
     ):
         container = create_app_container(settings=cfg)
         assert container.predictor.bundle.version == "v2"
+
+
+def test_model_and_agent_evaluations_and_dashboard_actions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cover run_model_evaluation, run_agent_evaluation, and interactive dashboard AppTest buttons."""
+    import pandas as pd
+    from streamlit.testing.v1 import AppTest
+
+    from orderpulse.rag.embedder import l2_normalize
+
+    class _HashEmbedder:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            self._model = None
+
+        def encode(self, texts: list[str]) -> np.ndarray:
+            vecs = np.zeros((len(texts), 384), dtype=np.float32)
+            for row_i, txt in enumerate(texts):
+                for tok in re.findall(r"[a-z0-9]+", txt.lower()):
+                    idx = zlib.crc32(tok.encode("utf-8")) % 384
+                    vecs[row_i, idx] += 1.0
+                if float(np.linalg.norm(vecs[row_i])) == 0.0:
+                    vecs[row_i, 0] = 1.0
+            return l2_normalize(vecs)
+
+    processed_dir = tmp_path / "processed"
+    models_dir = tmp_path / "models"
+    index_dir = tmp_path / "index"
+    artifacts_dir = tmp_path / "artifacts"
+    eval_sets_dir = tmp_path / "eval_sets"
+    reports_dir = tmp_path / "reports"
+    for d in (processed_dir, models_dir, index_dir, artifacts_dir, eval_sets_dir, reports_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    csv_path = generate_dev_orders_csv(tmp_path / "orders_base.csv", n_rows=320, seed=13)
+    cleaned = load_raw_orders(csv_path)
+    enriched = build_enriched_tables(cleaned, seed=13)
+    features = build_feature_table(
+        enriched.orders,
+        enriched.restaurants,
+        enriched.prep_logs,
+        enriched.rider_pings,
+        enriched.support_tickets,
+    )
+    features["split"] = time_based_split(features)
+    train_df = features.loc[features["split"] == "train"].reset_index(drop=True)
+    pipeline = FeaturePipeline().fit(train_df)
+    features.to_parquet(processed_dir / "features.parquet", index=False)
+    with (processed_dir / "feature_pipeline.pkl").open("wb") as fh:
+        pickle.dump(pipeline, fh)
+
+    arch = ModelArchConfig(
+        vocab_sizes={c: len(pipeline.cat_vocabs[c]) for c in CATEGORICAL_FEATURE_COLS}
+    )
+    model = OrderPulseNet(arch)
+    reg = ModelRegistry(models_dir)
+    reg.save(
+        "v1",
+        model,
+        arch,
+        {"mae": 99.0, "best_baseline_mae": 5.0},
+        {"temperature": 1.1, "bias": -0.2, "tau_star": 0.45, "conformal_q90": 4.0},
+        pipeline,
+    )
+    reg.promote("v1")
+
+    (reports_dir / "week2_history.json").write_text(
+        json.dumps(
+            [
+                {"epoch": 1, "train_loss": 1.4, "val_loss": 1.2},
+                {"epoch": 2, "train_loss": 1.0, "val_loss": 0.95},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    pd.DataFrame([{"run": "baseline_linear_logistic", "mae": 5.0}]).to_csv(
+        reports_dir / "week2_experiments.csv", index=False
+    )
+
+    cfg = Settings(
+        project_root=tmp_path,
+        processed_dir=processed_dir,
+        models_dir=models_dir,
+        index_dir=index_dir,
+        policies_dir=_POLICIES_DIR,
+        artifacts_dir=artifacts_dir,
+        eval_sets_dir=eval_sets_dir,
+        reports_dir=reports_dir,
+        api_auth_token="test-dash-token",
+    )
+
+    def _stub_encode(notes: list[str], model_name: str = "") -> np.ndarray:
+        _ = model_name
+        return np.full(
+            (len(notes), 384), 1.0 / np.sqrt(384), dtype=np.float32
+        )
+
+    monkeypatch.setattr("orderpulse.models.dataset.encode_texts_minilm", _stub_encode)
+    with patch("orderpulse.rag.retriever.PolicyEmbedder", _HashEmbedder):
+        model_summary = run_model_evaluation(settings=cfg)
+        assert (reports_dir / "week2.md").exists()
+        assert (reports_dir / "model_eval.json").exists()
+        assert (reports_dir / "figures" / "week2_learning_curves.png").exists()
+        assert isinstance(model_summary["metrics"], dict)
+        assert model_summary["metrics"]["mae"] != 99.0
+
+        rag_summary = run_rag_evaluation(settings=cfg)
+        assert rag_summary["n_queries"] == 60
+
+        agent_summary = run_agent_evaluation(settings=cfg)
+        assert agent_summary["n_cases"] == 120
+        assert agent_summary["injection_block_rate"] == 1.0
+        assert agent_summary["fallback_verified"] is True
+        assert (reports_dir / "agent_eval_v1.md").exists()
+        assert (reports_dir / "week3.md").exists()
+        assert (reports_dir / "final_report.md").exists()
+
+    # Interactive dashboard AppTest exercising health, risk score, agent resolve, policy search, and city filter
+    (artifacts_dir / "credit_ledger.jsonl").write_text(
+        json.dumps({"order_id": "ZMT-BLR-20260615-000001", "credit_inr": 75}) + "\n",
+        encoding="utf-8",
+    )
+    (artifacts_dir / "audit_log.jsonl").write_text(
+        json.dumps({"order_id": "ZMT-BLR-20260615-000001", "action": "ISSUE_CREDIT"}) + "\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("PROJECT_ROOT", str(tmp_path))
+    monkeypatch.setenv("PROCESSED_DIR", str(processed_dir))
+    monkeypatch.setenv("ARTIFACTS_DIR", str(artifacts_dir))
+    monkeypatch.setenv("REPORTS_DIR", str(reports_dir))
+    monkeypatch.setenv("API_AUTH_TOKEN", "test-dash-token")
+
+    def _mock_get(url: str, **kwargs: object) -> httpx.Response:
+        _ = kwargs
+        return httpx.Response(200, json={"status": "ok"}, request=httpx.Request("GET", url))
+
+    def _mock_post(url: str, **kwargs: object) -> httpx.Response:
+        _ = kwargs
+        req = httpx.Request("POST", url)
+        if url.endswith("/v1/risk/score"):
+            return httpx.Response(
+                200,
+                json={
+                    "risk_band": "HIGH",
+                    "sla_breach_probability": 0.82,
+                    "predicted_delay_min": 18.5,
+                    "delay_interval_low": 14.5,
+                    "delay_interval_high": 22.5,
+                    "top_drivers": ["distance_km=5.40 (+3.10m)"],
+                },
+                request=req,
+            )
+        if url.endswith("/v1/agent/resolve"):
+            return httpx.Response(
+                200,
+                json={"decision": {"action": "ISSUE_CREDIT", "credit_inr": 75}},
+                request=req,
+            )
+        return httpx.Response(
+            200,
+            json={"clauses": [{"clause_id": "CX-COLD-1.3", "score": 0.91}]},
+            request=req,
+        )
+
+    dashboard_file = Path(__file__).resolve().parent.parent / "dashboard" / "app.py"
+    with (
+        patch("httpx.get", side_effect=_mock_get),
+        patch("httpx.post", side_effect=_mock_post),
+    ):
+        at = AppTest.from_file(str(dashboard_file)).run(timeout=20)
+        assert not at.exception
+        if at.selectbox:
+            cities_opts = list(at.selectbox[0].options)
+            if len(cities_opts) > 1:
+                at.selectbox[0].select(cities_opts[1])
+        for btn in at.button:
+            if btn.label in {
+                "Check API Health",
+                "Score Order Risk",
+                "Run Guarded Resolution Agent",
+                "Search Policy Clauses",
+            }:
+                btn.click()
+        at.run(timeout=20)
+        assert not at.exception
+        assert len(at.success) >= 2
+        assert len(at.json) >= 1
