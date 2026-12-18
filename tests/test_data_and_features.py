@@ -225,9 +225,11 @@ def test_memory_optimization_and_no_row_loops() -> None:
 def test_run_data_pipeline_end_to_end(sample_raw_csv: Path, tmp_path: Path) -> None:
     """Run full Week 1 pipeline and verify Parquet outputs, 32 dense features, and unknown ID index 0."""
     processed_dir = tmp_path / "processed"
+    reports_dir = tmp_path / "reports"
     cfg = Settings(
         raw_orders_path=sample_raw_csv,
         processed_dir=processed_dir,
+        reports_dir=reports_dir,
         random_seed=42,
     )
     features, tickets = run_data_pipeline(cfg)
@@ -236,6 +238,8 @@ def test_run_data_pipeline_end_to_end(sample_raw_csv: Path, tmp_path: Path) -> N
     assert (processed_dir / "features.parquet").exists()
     assert (processed_dir / "tickets.parquet").exists()
     assert (processed_dir / "feature_pipeline.pkl").exists()
+    assert (reports_dir / "week1.md").exists()
+    assert "Memory savings" in (reports_dir / "week1.md").read_text(encoding="utf-8")
     assert not features[list(DENSE_FEATURE_COLS)].isna().any().any()
     assert len(tickets) > 0
 
