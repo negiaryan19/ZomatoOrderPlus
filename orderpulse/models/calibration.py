@@ -61,18 +61,66 @@ class TemperatureScaler(nn.Module):
         Returns:
             Fitted scalar temperature ``T``.
         """
-        logits_t = torch.tensor(val_logits, dtype=torch.float32)
-        labels_t = torch.tensor(val_labels, dtype=torch.float32)
+        logits_arr = np.asarray(val_logits, dtype=np.float32).reshape(-1)
+        labels_arr = np.asarray(val_labels, dtype=np.float32).reshape(-1)
+        if logits_arr.size == 0:
+            raise ValueError("val_logits and val_labels must be non-empty")
+        if logits_arr.size != labels_arr.size:
+            raise ValueError("val_logits and val_labels must have equal length")
+        if not (np.all(np.isfinite(logits_arr)) and np.all(np.isfinite(labels_arr))):
+            raise ValueError("val_logits and val_labels must contain only finite values")
+        if np.any((labels_arr < 0.0) | (labels_arr > 1.0)):
+            raise ValueError("val_labels must lie in [0, 1]")
+
+        logits_t = torch.from_numpy(logits_arr.copy())
+        labels_t = torch.from_numpy(labels_arr.copy())
         criterion = nn.BCEWithLogitsLoss()
-        optimizer = torch.optim.LBFGS([self.log_temp, self.bias], lr=0.05, max_iter=100)
+        optimizer = torch.optim.LBFGS(
+            [self.log_temp, self.bias],
+            lr=0.05,
+            max_iter=100,
+            line_search_fn="strong_wolfe",
+        )
+
+        best_loss = float("inf")
+        best_log_temp = float(
+            np.clip(
+                float(self.log_temp.detach().item()),
+                float(np.log(_MIN_TEMPERATURE)),
+                float(np.log(_MAX_TEMPERATURE)),
+            )
+        )
+        best_bias = float(self.bias.detach().item())
 
         def _closure() -> torch.Tensor:
+            nonlocal best_loss, best_log_temp, best_bias
             optimizer.zero_grad()
             loss: torch.Tensor = criterion(self.forward(logits_t), labels_t)
+            if torch.isfinite(loss):
+                loss_val = float(loss.detach().item())
+                log_temp_val = float(self.log_temp.detach().item())
+                bias_val = float(self.bias.detach().item())
+                if np.isfinite(log_temp_val) and np.isfinite(bias_val) and loss_val < best_loss:
+                    best_loss = loss_val
+                    best_log_temp = log_temp_val
+                    best_bias = bias_val
             loss.backward()  # type: ignore[no-untyped-call]
             return loss
 
         optimizer.step(_closure)  # type: ignore[no-untyped-call]
+        with torch.no_grad():
+            final_loss_val = float(criterion(self.forward(logits_t), labels_t).detach().item())
+            params_finite = bool(
+                torch.isfinite(self.log_temp).all() and torch.isfinite(self.bias).all()
+            )
+            if (
+                (not params_finite)
+                or (not np.isfinite(final_loss_val))
+                or final_loss_val > best_loss
+            ):
+                self.log_temp.fill_(best_log_temp)
+                self.bias.fill_(best_bias)
+            self.log_temp.clamp_(float(np.log(_MIN_TEMPERATURE)), float(np.log(_MAX_TEMPERATURE)))
         return self.temperature
 
 
