@@ -1,4 +1,4 @@
-.PHONY: install dev-data data train eval serve dashboard test lint format typecheck check clean all
+.PHONY: install dev-data data rag-index train eval serve dashboard test lint format typecheck check clean all
 
 PYTHON := .venv/bin/python
 UV := uv
@@ -11,6 +11,9 @@ dev-data:
 
 data:
 	$(PYTHON) -m orderpulse.features.pipeline
+
+rag-index:
+	$(PYTHON) -m orderpulse.rag.index
 
 train:
 	$(PYTHON) -m orderpulse.models.trainer

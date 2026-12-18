@@ -1,6 +1,8 @@
 """Agent tool contracts (Pydantic extra='forbid'), Strategy ActionExecutors, and OrderStore."""
 
 import json
+import os
+import threading
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
@@ -33,6 +35,16 @@ def _clean_str(value: object, default: str) -> str:
         return default
     text = str(value).strip()
     return default if text in {"", "nan", "NaN", "None", "<NA>", "NaT"} else text
+
+
+def _tail_needs_sanitize(ledger_path: Path) -> bool:
+    """Check in O(1) time whether a non-empty JSONL file lacks a trailing newline."""
+    with ledger_path.open("rb") as fh:
+        fh.seek(0, os.SEEK_END)
+        if fh.tell() == 0:
+            return False
+        fh.seek(-1, os.SEEK_END)
+        return fh.read(1) != b"\n"
 
 
 def _sanitize_jsonl_tail(ledger_path: Path) -> list[dict[str, object]]:
@@ -170,6 +182,7 @@ class OrderStore:
             self.gold_customers = set(gold_rows.astype(str))
 
         self.ledger_path = ledger_path
+        self._ledger_lock = threading.Lock()
         self.credit_ledger: list[dict[str, object]] = []
         self._credit_ops: dict[str, ActionResult] = {}
         self._committed_ops: dict[str, dict[str, object]] = {}
@@ -408,21 +421,22 @@ class OrderStore:
         }
 
     def record_ledger_entry(self, entry: dict[str, object]) -> None:
-        """Repair any malformed ledger tail, append JSONL record, and update indices."""
-        if self.ledger_path is not None:
-            self.ledger_path.parent.mkdir(parents=True, exist_ok=True)
-            if self.ledger_path.exists():
-                _sanitize_jsonl_tail(self.ledger_path)
-            with self.ledger_path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(entry, default=str) + "\n")
-        self.credit_ledger.append(entry)
-        credit_amt = to_int(entry.get("credit_inr"), 0)
-        oid = str(entry.get("order_id", ""))
-        if oid and credit_amt > 0:
-            self._order_credit_total[oid] = self._order_credit_total.get(oid, 0) + credit_amt
-        op_id = entry.get("operation_id")
-        if isinstance(op_id, str) and op_id:
-            self._index_committed_op(op_id, entry)
+        """Repair a truncated ledger tail if needed, append JSONL record, and update indices."""
+        with self._ledger_lock:
+            if self.ledger_path is not None:
+                self.ledger_path.parent.mkdir(parents=True, exist_ok=True)
+                if self.ledger_path.exists() and _tail_needs_sanitize(self.ledger_path):
+                    _sanitize_jsonl_tail(self.ledger_path)
+                with self.ledger_path.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(entry, default=str) + "\n")
+            self.credit_ledger.append(entry)
+            credit_amt = to_int(entry.get("credit_inr"), 0)
+            oid = str(entry.get("order_id", ""))
+            if oid and credit_amt > 0:
+                self._order_credit_total[oid] = self._order_credit_total.get(oid, 0) + credit_amt
+            op_id = entry.get("operation_id")
+            if isinstance(op_id, str) and op_id:
+                self._index_committed_op(op_id, entry)
 
     def get_committed_credit(self, operation_id: str) -> ActionResult | None:
         """Return prior committed ``ActionResult`` if ``operation_id`` already recorded a credit."""

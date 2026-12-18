@@ -473,3 +473,42 @@ def test_encode_texts_minilm_empty_and_dedup_fallback(
     assert encoded_calls == [["delayed prep", "fresh order"]]
     assert np.allclose(mats[0], mats[2])
     assert not np.allclose(mats[0], mats[1])
+
+
+def test_calibration_edge_cases_and_strong_wolfe() -> None:
+    """Verify TemperatureScaler validation, degenerate convergence, and conformal error guards."""
+    scaler = TemperatureScaler()
+    with pytest.raises(ValueError, match="non-empty"):
+        scaler.fit(np.array([], dtype=np.float32), np.array([], dtype=np.float32))
+    with pytest.raises(ValueError, match="equal length"):
+        scaler.fit(np.array([0.1, 0.2], dtype=np.float32), np.array([1.0], dtype=np.float32))
+    with pytest.raises(ValueError, match="finite"):
+        scaler.fit(
+            np.array([0.1, np.nan], dtype=np.float32), np.array([1.0, 0.0], dtype=np.float32)
+        )
+    with pytest.raises(ValueError, match=r"\[0, 1\]"):
+        scaler.fit(np.array([0.1, 0.2], dtype=np.float32), np.array([1.0, 2.0], dtype=np.float32))
+
+    # Degenerate constant logits + separable logits still converge with finite T, b
+    deg_scaler = TemperatureScaler()
+    deg_t = deg_scaler.fit(
+        np.zeros(20, dtype=np.float32),
+        np.ones(20, dtype=np.float32),
+    )
+    assert 0.05 <= deg_t <= 20.0
+    assert np.isfinite(deg_scaler.bias_value) and deg_scaler.bias_value > 0.0
+
+    sep_scaler = TemperatureScaler()
+    sep_t = sep_scaler.fit(
+        np.array([-8.0] * 10 + [8.0] * 10, dtype=np.float32),
+        np.array([0.0] * 10 + [1.0] * 10, dtype=np.float32),
+    )
+    assert 0.05 <= sep_t <= 20.0 and np.isfinite(sep_scaler.bias_value)
+
+    with pytest.raises(ValueError, match="alpha"):
+        fit_conformal_quantile(np.array([1.0]), np.array([1.0]), alpha=1.0)
+    with pytest.raises(ValueError, match="equal length"):
+        fit_conformal_quantile(np.array([1.0, 2.0]), np.array([1.0]), alpha=0.1)
+    assert conformal_interval_coverage(np.array([]), np.array([]), 1.0) == 0.0
+    assert ece(np.array([], dtype=np.float32), np.array([], dtype=np.float32)) == 0.0
+    assert calibrate_logits(np.array([0.0], dtype=np.float32), temperature=1000.0).shape == (1,)

@@ -110,7 +110,7 @@ flowchart LR
   2. **Live Risk + Conformal Scorer** displaying `[low, high]` delay intervals & IG drivers.
   3. **Guarded Agent Tester** with Hinglish, over-refund clamp, and prompt-injection presets.
   4. **Credit Ledger & Audit Log Viewer** + rendered evaluation figures.
-- **Engineering Rigor:** `ruff check` (`0` errors), `mypy --strict orderpulse/` (`46` files, `0` issues), `pytest --cov=orderpulse` (**46/46 passing, 94.07% coverage**), GitHub Actions CI (`.github/workflows/ci.yml`), unified `orderpulse` CLI, and non-root Docker containerization (`Dockerfile`, `docker-compose.yml`).
+- **Engineering Rigor:** `ruff check` (`0` errors), `mypy --strict orderpulse/` (`46` files, `0` issues), `pytest --cov=orderpulse` (**51/51 passing, 95.96% coverage**), GitHub Actions CI (`.github/workflows/ci.yml`), unified `orderpulse` CLI, and non-root Docker containerization (`Dockerfile`, `docker-compose.yml`).
 
 ---
 

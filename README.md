@@ -34,7 +34,7 @@ make serve
 | Prompt-Injection Block Rate (40 attacks) | `100%` | **100.0%** (`40/40`) |
 | North Star Net Refund Cost / 1k Orders | `>= 20%` lower | **-50.37%** (`₹66,400.0` vs `₹133,800.0` baseline) |
 | API Latency (`/v1/risk/score` batch=1, `/v1/agent/resolve` 50-user) | `< 40 ms` P95, `< 3.5 s` P95 | **1.72 ms** P95, **313.11 ms** P50 / **555.77 ms** P95 (`0` errors) |
-| Code Quality (`ruff`, `mypy --strict`, `pytest --cov`) | 0 errors, `>= 80%` | **0 errors**, **46/46 tests passed (`94.07%` coverage)** |
+| Code Quality (`ruff`, `mypy --strict`, `pytest --cov`) | 0 errors, `>= 80%` | **0 errors**, **51/51 tests passed (`95.96%` coverage)** |
 
 ## Presentation & Demo Materials
 

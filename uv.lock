@@ -2178,7 +2178,7 @@ requires-dist = [
     { name = "scikit-learn", specifier = ">=1.4" },
     { name = "seaborn", marker = "extra == 'dev'", specifier = ">=0.13" },
     { name = "sentence-transformers", specifier = ">=3.0" },
-    { name = "streamlit", marker = "extra == 'ui'", specifier = ">=1.40" },
+    { name = "streamlit", marker = "extra == 'ui'", specifier = ">=1.49" },
     { name = "structlog", specifier = ">=24.1" },
     { name = "tabulate", specifier = ">=0.9" },
     { name = "tenacity", specifier = ">=8.3" },
