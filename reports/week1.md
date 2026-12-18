@@ -9,8 +9,8 @@
 
 ## 2. Memory Optimization & Vectorisation (`orderpulse/data/loaders.py`)
 - Replaced `object` string columns (excluding IDs and free-text columns) with `category`, downcast `float64 -> float32`, and downcast integer columns to `int8`/`int16`/`Int8`.
-- **No row-wise loops:** All cleaning, Haversine distance (`orderpulse/features/geo.py`), `rider_pings` trajectory interpolation (`orderpulse/data/enrich.py`), and rolling windows (`orderpulse/features/rolling.py`) use vectorised NumPy/Pandas operations (`.iterrows()` and `.itertuples()` are explicitly banned and unit-tested against).
-- **Memory savings:** Observed **64.82% reduction** on the 45,592-row cleaned synthetic dev run (`49.24 MB` naive `object`/`float64`/`int64` -> `17.32 MB` optimized, completed in **6.46 s**; target `>= 60%` and `< 90 s`). *(Replace `data/raw/orders_base.csv` with the Kaggle CSV and run `make data` to refresh for real Kaggle rows.)*
+- **No row-wise loops:** All cleaning, Haversine distance (`orderpulse/features/geo.py`), `rider_pings` trajectory interpolation (`orderpulse/data/enrich.py`), and rolling windows (`orderpulse/features/rolling.py`) use vectorised NumPy/Pandas operations (row iteration via `iterrows` and `itertuples` is explicitly banned and unit-tested against).
+- **Memory savings:** Observed **64.90% reduction** on the 45,592-row cleaned feature table (9,296 support tickets; 43.47% SLA breach rate; `49.18 MB` naive `object`/`float64`/`int64` -> `17.26 MB` optimized, completed in **2.67 s**; target `>= 60%` and `< 90 s`). *(Replace `data/raw/orders_base.csv` with the Kaggle CSV and run `make data` to refresh for real Kaggle rows.)*
 
 ## 3. Leakage Prevention Proof (`orderpulse/features/rolling.py`)
 - **Time-based rolling windows with `closed='left'`:** `kitchen_load_30m` and `zone_density_60m` compute counts strictly over `[t - window, t)`, excluding the current order and any future or same-timestamp orders.
