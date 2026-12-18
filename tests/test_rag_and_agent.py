@@ -18,7 +18,7 @@ from orderpulse.agent.guardrails import (
     parse_and_validate_decision,
 )
 from orderpulse.agent.llm_client import DeterministicOfflineLLMClient
-from orderpulse.agent.tools import AgentToolkit, OrderStore
+from orderpulse.agent.tools import AgentToolkit, OrderStore, _sanitize_jsonl_tail
 from orderpulse.core.schemas import (
     LLMResponse,
     Message,
@@ -1136,3 +1136,28 @@ def test_policy_embedder_local_fallback_and_l2_normalize_edges(
     encoded = embedder.encode(["late food", "damaged seal"])
     assert encoded.shape == (2, 384)
     assert np.allclose(np.linalg.norm(encoded, axis=1), 1.0, atol=1e-5)
+
+
+def test_order_store_ledger_o1_tail_check_and_repair(tmp_path: Path) -> None:
+    """Verify record_ledger_entry skips full JSONL scan on clean appends and repairs bad tails."""
+    ledger_path = tmp_path / "credit_ledger.jsonl"
+    ledger_path.write_text("", encoding="utf-8")  # 0-byte existing file
+    df = pd.DataFrame([{"order_id": "O-1", "order_placed_at": "2026-06-15T12:00:00Z"}])
+    store = OrderStore(features_df=df, ledger_path=ledger_path)
+
+    with patch(
+        "orderpulse.agent.tools._sanitize_jsonl_tail", wraps=_sanitize_jsonl_tail
+    ) as sanitize_spy:
+        store.record_ledger_entry({"order_id": "O-1", "credit_inr": 60, "operation_id": "op-1"})
+        store.record_ledger_entry({"order_id": "O-2", "credit_inr": 80, "operation_id": "op-2"})
+        assert sanitize_spy.call_count == 0
+
+        # Simulate interrupted partial JSON write without trailing newline
+        with ledger_path.open("a", encoding="utf-8") as fh:
+            fh.write('{"order_id": "TRUNCATED"')
+
+        store.record_ledger_entry({"order_id": "O-3", "credit_inr": 90, "operation_id": "op-3"})
+        assert sanitize_spy.call_count == 1
+
+    reloaded = OrderStore(features_df=df, ledger_path=ledger_path)
+    assert [rec["order_id"] for rec in reloaded.credit_ledger] == ["O-1", "O-2", "O-3"]
