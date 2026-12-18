@@ -47,7 +47,7 @@ dev = [
     "ipykernel>=6.29",
 ]
 ui = [
-    "streamlit>=1.40",
+    "streamlit>=1.49",
 ]
 
 [build-system]
