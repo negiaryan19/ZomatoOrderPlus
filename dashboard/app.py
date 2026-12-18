@@ -117,7 +117,7 @@ def main() -> None:
                 longitude="lon",
                 size="orders",
             )
-            st.dataframe(view.head(25), use_container_width=True)
+            st.dataframe(view.head(25), width="stretch")
 
     with tab_risk:
         with st.form("risk_score_form"):
@@ -225,11 +225,11 @@ def main() -> None:
         with col_l:
             st.subheader("Recent Credit Ledger (`artifacts/credit_ledger.jsonl`)")
             ledger_rows = read_recent_jsonl(artifacts_dir / "credit_ledger.jsonl", limit=30)
-            st.dataframe(pd.DataFrame(ledger_rows), use_container_width=True)
+            st.dataframe(pd.DataFrame(ledger_rows), width="stretch")
         with col_r:
             st.subheader("Recent PII-Masked Audit Log (`artifacts/audit_log.jsonl`)")
             audit_rows = read_recent_jsonl(artifacts_dir / "audit_log.jsonl", limit=30)
-            st.dataframe(pd.DataFrame(audit_rows), use_container_width=True)
+            st.dataframe(pd.DataFrame(audit_rows), width="stretch")
 
         fig_dir = reports_dir / "figures"
         if fig_dir.exists():
