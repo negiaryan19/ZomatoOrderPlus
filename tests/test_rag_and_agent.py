@@ -1,6 +1,7 @@
 """Tests for Policy RAG chunking, FAISS+BM25 HybridRetriever, tools, guardrails, and LangGraph agent."""
 
 import datetime
+import json
 import re
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -1161,3 +1162,227 @@ def test_order_store_ledger_o1_tail_check_and_repair(tmp_path: Path) -> None:
 
     reloaded = OrderStore(features_df=df, ledger_path=ledger_path)
     assert [rec["order_id"] for rec in reloaded.credit_ledger] == ["O-1", "O-2", "O-3"]
+
+
+def test_rag_chunker_and_retriever_edge_cases(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cover chunker section inference, CrossEncoder fallback, and retriever integrity guards."""
+    from orderpulse.rag.index import build_policy_index
+
+    empty_dir = tmp_path / "empty_policies"
+    empty_dir.mkdir()
+    with pytest.raises(FileNotFoundError, match="No policy markdown files"):
+        parse_policy_corpus(empty_dir)
+
+    policies_dir = tmp_path / "policies"
+    policies_dir.mkdir()
+    (policies_dir / "mixed_sections.md").write_text(
+        "\n".join(
+            [
+                "## GOLD-1.1 Gold priority",
+                "Gold priority queue rule.",
+                "## FRAUD-1.1 Fraud flag",
+                "Repeated refund abuse flagged.",
+                "## CX-COLD-1.1 Cold food",
+                "Cold food escalation.",
+                "## CX-REF-1.1 Late refund",
+                "Late refund compensation cap Rs 120.",
+                "max_credit_inr: 120",
+                "## ESC-1.1 High value escalation",
+                "High value escalation over Rs 2500.",
+                "## CX-DEL-1.1 Delivery delay",
+                "Standard delivery delay update.",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    chunks_df = parse_policy_corpus(policies_dir)
+    sec_by_id = dict(zip(chunks_df["clause_id"], chunks_df["section"], strict=True))
+    assert sec_by_id == {
+        "GOLD-1.1": "gold",
+        "FRAUD-1.1": "fraud",
+        "CX-COLD-1.1": "cold_food",
+        "CX-REF-1.1": "refund",
+        "ESC-1.1": "escalation",
+        "CX-DEL-1.1": "delay",
+    }
+
+    single_chunk = PolicyChunk(
+        clause_id="GOLD-1.1",
+        section="gold",
+        text="[GOLD-1.1] Gold priority queue rule.",
+        score=0.9,
+    )
+    expanded = expand_hinglish_query("Rs 3000 order Rs 800 credit baar baar")
+    assert "high value order threshold escalate" in expanded
+    assert "high requested credit ceiling escalate" in expanded
+    assert "repeat claims fraud" in expanded
+
+    domain_reranker = HybridDomainReranker()
+    assert domain_reranker.rerank("gold", [single_chunk], top_k=5) == [single_chunk]
+    esc_chunk = PolicyChunk(clause_id="ESC-1.1", section="escalation", text="Escalation", score=0.5)
+    fb_chunk = PolicyChunk(clause_id="OPS-FB-1.1", section="escalation", text="Fallback", score=0.5)
+    reranked_dom = domain_reranker.rerank(
+        "Rs 3000 order timeout outage fallback", [single_chunk, esc_chunk, fb_chunk], top_k=3
+    )
+    assert reranked_dom[0].clause_id in {"ESC-1.1", "OPS-FB-1.1"}
+
+    ce_calls: list[dict[str, object]] = []
+
+    class _MockCE:
+        def __init__(self, model_name: str, **kwargs: object) -> None:
+            ce_calls.append({"model_name": model_name, **kwargs})
+            if kwargs.get("local_files_only"):
+                raise OSError("missing local cross-encoder")
+
+        def predict(self, pairs: list[tuple[str, str]], **kwargs: object) -> np.ndarray:
+            _ = kwargs
+            return np.arange(len(pairs), dtype=np.float32) + 0.5
+
+    monkeypatch.setattr("sentence_transformers.CrossEncoder", _MockCE)
+    ce = CrossEncoderReranker()
+    assert len(ce_calls) == 2 and ce_calls[0].get("local_files_only") is True
+    assert ce.rerank("late food", [], top_k=3) == []
+    c2 = PolicyChunk(clause_id="CX-DEL-1.1", section="delay", text="Delay rule", score=0.4)
+    reranked_ce = ce.rerank("late food", [single_chunk, c2], top_k=1)
+    assert len(reranked_ce) == 1 and reranked_ce[0].clause_id == "CX-DEL-1.1"
+
+    idx_dir = tmp_path / "rag_index"
+    embedder = _FakeEmbedder()
+    build_policy_index(
+        policies_dir=policies_dir,
+        index_dir=idx_dir,
+        embedder=embedder,
+        embedding_model_name="fake-model",
+    )
+
+    no_rerank = HybridRetriever(
+        index_dir=idx_dir,
+        policies_dir=policies_dir,
+        embedder=embedder,
+        use_reranker=False,
+        embedding_model_name="fake-model",
+    )
+    assert no_rerank.search_sync("   ", k=2) == []
+    plain_hits = no_rerank.search_sync("gold late refund", k=2, filters={"section": "gold"})
+    assert len(plain_hits) == 1 and plain_hits[0].clause_id == "GOLD-1.1"
+
+    # Empty corpus fast-path inside search_sync
+    orig_chunks = no_rerank.chunks_df
+    no_rerank.chunks_df = orig_chunks.iloc[0:0]
+    assert no_rerank.search_sync("gold late", k=2) == []
+    no_rerank.chunks_df = orig_chunks
+
+    # _resolve_generation_dir error paths
+    pointer = idx_dir / "current_gen.json"
+    pointer_backup = pointer.read_text(encoding="utf-8")
+    pointer.write_text("{bad json", encoding="utf-8")
+    assert HybridRetriever._resolve_generation_dir(idx_dir, policies_dir, "fake-model")[1] == (
+        "invalid generation pointer"
+    )
+    pointer.write_text('{"generation_id": ""}', encoding="utf-8")
+    assert HybridRetriever._resolve_generation_dir(idx_dir, policies_dir, "fake-model")[1] == (
+        "missing generation_id"
+    )
+
+    pointer.write_text(pointer_backup, encoding="utf-8")
+    gen_id = str(json.loads(pointer_backup)["generation_id"])
+    meta_path = idx_dir / "generations" / gen_id / "index_meta.json"
+    meta_backup = meta_path.read_text(encoding="utf-8")
+    meta_path.write_text("{bad json", encoding="utf-8")
+    assert HybridRetriever._resolve_generation_dir(idx_dir, policies_dir, "fake-model")[1] == (
+        "invalid generation manifest"
+    )
+    meta_path.unlink()
+    assert HybridRetriever._resolve_generation_dir(idx_dir, policies_dir, "fake-model")[1] == (
+        "generation artifacts incomplete"
+    )
+    meta_path.write_text(meta_backup, encoding="utf-8")
+
+    # Corpus hash mismatch triggers rebuild cleanly
+    (policies_dir / "extra_note.md").write_text(
+        "## CX-MIS-2.1 Missing item\nExtra missing item rule.\n",
+        encoding="utf-8",
+    )
+    assert HybridRetriever._resolve_generation_dir(idx_dir, policies_dir, "fake-model")[1] == (
+        "policy corpus changed"
+    )
+    rebuilt = HybridRetriever(
+        index_dir=idx_dir,
+        policies_dir=policies_dir,
+        embedder=embedder,
+        embedding_model_name="fake-model",
+    )
+    assert "CX-MIS-2.1" in rebuilt.known_clause_ids
+
+    # Corrupt artifact count triggers rebuild or raises RuntimeError when unrecoverable
+    with patch.object(
+        HybridRetriever,
+        "_load_generation_artifacts",
+        side_effect=[
+            (rebuilt.faiss_index, rebuilt.bm25, rebuilt.chunks_df.iloc[:2]),
+            (rebuilt.faiss_index, rebuilt.bm25, rebuilt.chunks_df),
+        ],
+    ):
+        healed = HybridRetriever(
+            index_dir=idx_dir,
+            policies_dir=policies_dir,
+            embedder=embedder,
+            embedding_model_name="fake-model",
+        )
+        assert len(healed.chunks_df) == len(rebuilt.chunks_df)
+
+    with (
+        patch.object(
+            HybridRetriever,
+            "_load_generation_artifacts",
+            return_value=(rebuilt.faiss_index, rebuilt.bm25, rebuilt.chunks_df.iloc[:2]),
+        ),
+        pytest.raises(RuntimeError, match="Corrupt policy index generation"),
+    ):
+        HybridRetriever(
+            index_dir=idx_dir,
+            policies_dir=None,
+            embedder=embedder,
+            embedding_model_name="fake-model",
+        )
+
+    # Rebuilt index still failing _resolve_generation_dir raises RuntimeError cleanly
+    with (
+        patch("orderpulse.rag.retriever.build_policy_index"),
+        patch.object(
+            HybridRetriever,
+            "_resolve_generation_dir",
+            return_value=(None, "still broken"),
+        ),
+        pytest.raises(RuntimeError, match="Rebuilt policy index still unusable"),
+    ):
+        HybridRetriever(
+            index_dir=idx_dir,
+            policies_dir=policies_dir,
+            embedder=embedder,
+            embedding_model_name="fake-model",
+        )
+
+    with (
+        patch.object(
+            HybridRetriever,
+            "_load_generation_artifacts",
+            return_value=(rebuilt.faiss_index, rebuilt.bm25, rebuilt.chunks_df.iloc[:2]),
+        ),
+        patch("orderpulse.rag.retriever.build_policy_index"),
+        patch.object(
+            HybridRetriever,
+            "_resolve_generation_dir",
+            side_effect=[(rebuilt.generation_dir, ""), (None, "rebuild check failed")],
+        ),
+        pytest.raises(RuntimeError, match="Rebuilt policy index failed check"),
+    ):
+        HybridRetriever(
+            index_dir=idx_dir,
+            policies_dir=policies_dir,
+            embedder=embedder,
+            embedding_model_name="fake-model",
+        )

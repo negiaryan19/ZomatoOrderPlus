@@ -12,7 +12,7 @@ from sklearn.metrics.pairwise import cosine_similarity
 from orderpulse.config import Settings
 from orderpulse.data.enrich import build_enriched_tables
 from orderpulse.data.loaders import iter_ping_chunks, load_raw_orders, optimize_dataframe_memory
-from orderpulse.data.validation import validate_supporting_tables
+from orderpulse.data.validation import validate_orders_table, validate_supporting_tables
 from orderpulse.features.geo import cosine_similarity_numpy, haversine_km
 from orderpulse.features.pipeline import (
     DENSE_FEATURE_COLS,
@@ -359,3 +359,106 @@ def test_festival_distribution_delivery_timestamps_and_pipeline_na(tmp_path: Pat
     assert pipeline.global_medians["distance_km"] != pytest.approx(20.0)
     transformed = pipeline.transform_dense(na_df)
     assert np.isfinite(transformed).all()
+
+
+def test_loaders_and_validation_edge_cases(tmp_path: Path) -> None:
+    """Cover nullable Int8/Int16/Int32 downcasting, CSV ping chunking, and FK validation raises."""
+    with pytest.raises(FileNotFoundError, match="Raw orders file not found"):
+        load_raw_orders(tmp_path / "missing_orders.csv")
+
+    mem_df = pd.DataFrame(
+        {
+            "all_na_int": pd.Series([pd.NA, pd.NA], dtype="Int64"),
+            "small_int": pd.Series([10, pd.NA], dtype="Int64"),
+            "mid_int": pd.Series([25000, -1000], dtype="Int64"),
+            "big_int": pd.Series([100000, 200000], dtype="Int64"),
+        }
+    )
+    opt_df = optimize_dataframe_memory(mem_df)
+    assert str(opt_df["all_na_int"].dtype) == "Int8"
+    assert str(opt_df["small_int"].dtype) == "Int8"
+    assert str(opt_df["mid_int"].dtype) == "Int16"
+    assert str(opt_df["big_int"].dtype) == "Int32"
+
+    pings_csv = tmp_path / "pings.csv"
+    pd.DataFrame(
+        {
+            "order_id": ["O-1", "O-2", "O-3"],
+            "rider_id": ["R-1", "R-1", "R-2"],
+            "lat": [12.9, 12.91, 12.92],
+            "lon": [77.6, 77.61, 77.62],
+            "speed_kmph": [22.0, 24.0, 18.0],
+            "ping_ts": [
+                "2026-06-15T12:00:00Z",
+                "2026-06-15T12:05:00Z",
+                "2026-06-15T12:10:00Z",
+            ],
+        }
+    ).to_csv(pings_csv, index=False)
+    chunks = list(iter_ping_chunks(pings_csv, chunksize=2))
+    assert [len(c) for c in chunks] == [2, 1]
+
+    from orderpulse.data.dev_seed import generate_dev_orders_csv
+
+    raw_csv = generate_dev_orders_csv(tmp_path / "orders_base.csv", n_rows=20, seed=5)
+    cleaned = load_raw_orders(raw_csv)
+    enriched = build_enriched_tables(cleaned, seed=5)
+    bad_orders = enriched.orders.copy()
+    bad_orders.loc[bad_orders.index[0], "picked_up_at"] = bad_orders.loc[
+        bad_orders.index[0], "order_placed_at"
+    ] - datetime.timedelta(minutes=5)
+    with pytest.raises(ValueError, match="picked_up_at must be >="):
+        validate_orders_table(bad_orders)
+
+    validate_supporting_tables(
+        enriched.orders,
+        enriched.restaurants,
+        enriched.prep_logs,
+        enriched.rider_pings,
+        enriched.support_tickets,
+    )
+
+    orphan_rest_orders = enriched.orders.copy()
+    orphan_rest_orders["restaurant_id"] = orphan_rest_orders["restaurant_id"].astype("string")
+    orphan_rest_orders.loc[orphan_rest_orders.index[0], "restaurant_id"] = "RST-MISSING"
+    with pytest.raises(ValueError, match="restaurant_id missing"):
+        validate_supporting_tables(
+            orphan_rest_orders,
+            enriched.restaurants,
+            enriched.prep_logs,
+            enriched.rider_pings,
+            enriched.support_tickets,
+        )
+
+    orphan_prep = enriched.prep_logs.copy()
+    orphan_prep.loc[orphan_prep.index[0], "order_id"] = "O-ORPHAN"
+    with pytest.raises(ValueError, match="prep_logs contains orphan"):
+        validate_supporting_tables(
+            enriched.orders,
+            enriched.restaurants,
+            orphan_prep,
+            enriched.rider_pings,
+            enriched.support_tickets,
+        )
+
+    orphan_pings = enriched.rider_pings.copy()
+    orphan_pings.loc[orphan_pings.index[0], "order_id"] = "O-ORPHAN"
+    with pytest.raises(ValueError, match="rider_pings contains orphan"):
+        validate_supporting_tables(
+            enriched.orders,
+            enriched.restaurants,
+            enriched.prep_logs,
+            orphan_pings,
+            enriched.support_tickets,
+        )
+
+    orphan_tickets = enriched.support_tickets.copy()
+    orphan_tickets.loc[orphan_tickets.index[0], "order_id"] = "ZMT-BLR-20260615-999999"
+    with pytest.raises(ValueError, match="support_tickets contains orphan"):
+        validate_supporting_tables(
+            enriched.orders,
+            enriched.restaurants,
+            enriched.prep_logs,
+            enriched.rider_pings,
+            orphan_tickets,
+        )

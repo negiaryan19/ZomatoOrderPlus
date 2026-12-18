@@ -9,7 +9,7 @@ from pydantic import ValidationError
 
 from orderpulse.core.decorators import async_retry_with_backoff, log_execution_latency, ttl_cache
 from orderpulse.core.logging import get_trace_id, mask_pii, set_trace_id
-from orderpulse.core.schemas import ResolutionDecision
+from orderpulse.core.schemas import ResolutionDecision, to_float, to_int
 
 
 @pytest.mark.asyncio
@@ -172,3 +172,39 @@ async def test_ttl_cache_instance_isolation_kwarg_normalization_and_4xx_no_retry
 
     masked = mask_pii("Call +91 98765 43210 or 09876543210")
     assert masked == "Call [PHONE] or [PHONE]"
+
+
+def test_to_float_and_to_int_scalar_coercion() -> None:
+    """Cover finite, string, fallback object, boolean, and non-finite coercions."""
+
+    class _NumStr:
+        def __init__(self, text: str) -> None:
+            self._text = text
+
+        def __str__(self) -> str:
+            return self._text
+
+    assert to_float(None, 1.5) == 1.5
+    assert to_float(True, 1.5) == 1.5
+    assert to_float(3, 0.0) == 3.0
+    assert to_float(float("nan"), 2.5) == 2.5
+    assert to_float(float("inf"), 2.5) == 2.5
+    assert to_float("4.25", 0.0) == 4.25
+    assert to_float("inf", 2.5) == 2.5
+    assert to_float("not-a-number", 2.5) == 2.5
+    assert to_float(_NumStr("7.5"), 0.0) == 7.5
+    assert to_float(_NumStr("nan"), 3.5) == 3.5
+    assert to_float(_NumStr("bad"), 3.5) == 3.5
+
+    assert to_int(None, 9) == 9
+    assert to_int(False, 9) == 9
+    assert to_int(42, 0) == 42
+    assert to_int(3.9, 0) == 3
+    assert to_int(float("nan"), 9) == 9
+    assert to_int("12", 0) == 12
+    assert to_int("12.8", 0) == 12
+    assert to_int("inf", 9) == 9
+    assert to_int("invalid", 9) == 9
+    assert to_int(_NumStr("19"), 0) == 19
+    assert to_int(_NumStr("nan"), 9) == 9
+    assert to_int(_NumStr("oops"), 9) == 9
