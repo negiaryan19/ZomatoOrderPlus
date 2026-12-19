@@ -46,6 +46,23 @@ def compute_zone_risk_summary(features_df: pd.DataFrame) -> pd.DataFrame:
     return agg
 
 
+def pick_sample_delayed_order(
+    features_df: pd.DataFrame,
+    min_delay_min: int = 18,
+    default: tuple[str, str] = ("ZMT-CCU-20260621-000007", "CUS-00000774"),
+) -> tuple[str, str]:
+    """Select an existing delayed ``(order_id, customer_id)`` pair for dashboard demos."""
+    if features_df.empty or not {"order_id", "customer_id"}.issubset(features_df.columns):
+        return default
+    candidates = features_df
+    if "delay_min" in features_df.columns:
+        delayed = features_df.loc[features_df["delay_min"] >= min_delay_min]
+        if not delayed.empty:
+            candidates = delayed
+    row = candidates.iloc[0]
+    return str(row["order_id"]), str(row["customer_id"])
+
+
 def read_recent_jsonl(path: Path, limit: int = 100) -> list[dict[str, object]]:
     """Load the latest ``limit`` valid JSON records from a JSONL ledger or audit file."""
     if not path.exists():

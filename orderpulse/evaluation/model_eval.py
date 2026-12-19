@@ -269,7 +269,7 @@ def run_model_evaluation(settings: Settings | None = None) -> dict[str, object]:
 - **SLA Breach PR-AUC / F1:** {current_metrics.get("pr_auc")} / {current_metrics.get("f1")}
 - **Calibration (Temperature Scaling `T = {bundle.temperature:.4f}`, `b = {bundle.calibration_bias:+.4f}`):** ECE reduced from `{current_metrics.get("ece_raw")}` -> **`{current_metrics.get("ece_calibrated")}`**
 - **Festival Slice MAE:** {festival_mae:.3f} min
-- **Split Conformal 90% Interval Half-Width (`q_hat`):** {f"+/- {bundle.conformal_q90:.2f} min (empirical test coverage: {conformal_cov * 100:.1f}%)" if bundle.conformal_q90 is not None and conformal_cov is not None else "N/A"}
+- **Split Conformal 90% Interval Half-Width (`q_hat`):** {f"+/- {bundle.conformal_q90:.2f} min (empirical test coverage: {conformal_cov * 100:.2f}%)" if bundle.conformal_q90 is not None and conformal_cov is not None else "N/A"}
 - **Cost-Optimal Threshold (`tau*`):** `{bundle.optimal_threshold}` -> Expected Savings: **₹{test_savings_1k:.2f} per 1,000 orders** (Baseline: ₹{test_base_1k:.2f}, Optimal: ₹{test_cost_1k:.2f})
 - **Reactive Cost +/-30% Sensitivity:** Low (`C_reactive=₹66.5`): ₹{savings_low_1k:.2f} / 1k orders | High (`C_reactive=₹123.5`): ₹{savings_high_1k:.2f} / 1k orders
 
@@ -278,6 +278,8 @@ def run_model_evaluation(settings: Settings | None = None) -> dict[str, object]:
 - **Weighted BCE (`pos_weight = N_neg / N_pos`):** SLA breaches are the minority class, so unweighted BCE under-predicts positive breach risk. Weighting misses proportionally raises recall, and post-hoc temperature scaling restores calibrated probabilities (`ECE <= 0.05`).
 
 ## 3. Experiment & Ablation Table
+> *Note: Baseline and ablation sweep runs train up to 10 epochs for rapid comparison, while the promoted `OrderPulseNet` bundle (`artifacts/models/{bundle.version}/`) trains up to 20 epochs with `EarlyStopping(patience=5)` on the identical splits and Stormy/Festival slice.*
+
 {exp_md}
 
 ## 4. PSI Drift Check (Train vs Test, alert > 0.2)

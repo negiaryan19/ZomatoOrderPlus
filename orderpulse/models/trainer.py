@@ -368,6 +368,7 @@ def _train_tabular_baselines(
     train_df: pd.DataFrame,
     test_df: pd.DataFrame,
     pipeline: FeaturePipeline,
+    stormy_fest_mask: NDArray[np.bool_] | None = None,
 ) -> list[dict[str, object]]:
     """Train Linear+Logistic and LightGBM baselines on dense + categorical features."""
     import lightgbm as lgb
@@ -416,6 +417,26 @@ def _train_tabular_baselines(
     lgb_prob = np.asarray(lgb_cls.predict_proba(x_te), dtype=np.float64)[:, 1]
     lgb_f1 = float(f1_score(y_te_cls, (lgb_prob >= 0.5).astype(int), zero_division=0))
 
+    sf_mask = (
+        stormy_fest_mask
+        if stormy_fest_mask is not None
+        else (
+            test_df["weather"].astype(str).isin(["Stormy", "Fog"])
+            | test_df["is_festival"].astype(bool)
+        ).to_numpy()
+    )
+    has_sf = bool(sf_mask.any())
+    lin_sf_mae = float(
+        mean_absolute_error(y_te_reg[sf_mask], lin_pred_reg[sf_mask])
+        if has_sf
+        else mean_absolute_error(y_te_reg, lin_pred_reg)
+    )
+    lgb_sf_mae = float(
+        mean_absolute_error(y_te_reg[sf_mask], lgb_pred_reg[sf_mask])
+        if has_sf
+        else mean_absolute_error(y_te_reg, lgb_pred_reg)
+    )
+
     return [
         {
             "run": "baseline_linear_logistic",
@@ -424,6 +445,7 @@ def _train_tabular_baselines(
             "pr_auc": round(float(average_precision_score(y_te_cls, lin_prob)), 4),
             "f1": round(lin_f1, 4),
             "ece": round(ece(lin_prob, y_te_cls), 4),
+            "stormy_festival_mae": round(lin_sf_mae, 4),
         },
         {
             "run": "baseline_lightgbm",
@@ -432,6 +454,7 @@ def _train_tabular_baselines(
             "pr_auc": round(float(average_precision_score(y_te_cls, lgb_prob)), 4),
             "f1": round(lgb_f1, 4),
             "ece": round(ece(lgb_prob, y_te_cls), 4),
+            "stormy_festival_mae": round(lgb_sf_mae, 4),
         },
     ]
 
@@ -514,13 +537,13 @@ def run_training_pipeline(settings: Settings | None = None) -> dict[str, object]
     n_neg = max(len(train_df) - n_pos, 1)
     natural_pos_weight = n_neg / n_pos
 
-    # 1. Baselines
-    experiments = _train_tabular_baselines(train_df, test_df, pipeline)
-    best_baseline_mae = min(float(str(r["mae"])) for r in experiments)
-
     stormy_fest_mask = (
         test_df["weather"].astype(str).isin(["Stormy", "Fog"]) | test_df["is_festival"].astype(bool)
     ).to_numpy()
+
+    # 1. Baselines
+    experiments = _train_tabular_baselines(train_df, test_df, pipeline, stormy_fest_mask)
+    best_baseline_mae = min(float(str(r["mae"])) for r in experiments)
 
     # 2. Sweep runs (Huber delta vs MSE, pos_weight, lambda_cls, ablations)
     sweep_specs: list[tuple[str, ModelArchConfig, TrainConfig]] = [

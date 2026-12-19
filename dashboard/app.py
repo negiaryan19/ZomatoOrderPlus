@@ -16,6 +16,7 @@ from orderpulse.config import get_settings
 from orderpulse.evaluation.ops_snapshot import (
     compute_zone_risk_summary,
     load_eval_reports,
+    pick_sample_delayed_order,
     read_recent_jsonl,
 )
 
@@ -43,6 +44,20 @@ def _load_zone_summary(processed_dir: Path) -> pd.DataFrame:
     ]
     df = pd.read_parquet(feat_path, columns=cols)
     return compute_zone_risk_summary(df)
+
+
+@st.cache_data(ttl=60)
+def _load_sample_order(processed_dir: Path) -> tuple[str, str]:
+    feat_path = processed_dir / "features.parquet"
+    if not feat_path.exists():
+        return pick_sample_delayed_order(pd.DataFrame())
+    import pyarrow.parquet as pq
+
+    avail = set(pq.ParquetFile(feat_path).schema_arrow.names)
+    if not {"order_id", "customer_id"}.issubset(avail):
+        return pick_sample_delayed_order(pd.DataFrame())
+    cols = ["order_id", "customer_id", *(["delay_min"] if "delay_min" in avail else [])]
+    return pick_sample_delayed_order(pd.read_parquet(feat_path, columns=cols))
 
 
 def _is_trusted_token_url(target_url: str, trusted_base: str) -> bool:
@@ -78,6 +93,7 @@ def main() -> None:
             st.sidebar.warning(f"API unreachable ({exc}); offline parquet views still work.")
 
     reports = load_eval_reports(reports_dir)
+    sample_order_id, sample_customer_id = _load_sample_order(processed_dir)
     agent_rep = reports.get("agent_eval", {})
     model_rep = reports.get("model_eval", {})
     rag_rep = reports.get("rag_eval", {})
@@ -122,7 +138,7 @@ def main() -> None:
     with tab_risk:
         with st.form("risk_score_form"):
             c1, c2, c3 = st.columns(3)
-            order_id = c1.text_input("Order ID", value="ZMT-BLR-20260615-000001")
+            order_id = c1.text_input("Order ID", value=sample_order_id)
             distance_km = c2.slider("Distance (km)", 0.5, 25.0, 5.4)
             weather = c3.selectbox(
                 "Weather", ["Stormy", "Sunny", "Cloudy", "Fog", "Windy", "Sandstorms"]
@@ -170,8 +186,8 @@ def main() -> None:
         )
         cust_msg = st.text_area("Customer Message", value=preset.split(": ", 1)[-1])
         a_col1, a_col2 = st.columns(2)
-        agent_oid = a_col1.text_input("Order ID ", value="ZMT-BLR-20260615-000001")
-        cust_id = a_col2.text_input("Customer ID", value="CUS-00000001")
+        agent_oid = a_col1.text_input("Order ID", value=sample_order_id, key="agent_order_id")
+        cust_id = a_col2.text_input("Customer ID", value=sample_customer_id)
         if st.button("Run Guarded Resolution Agent"):
             if cfg.api_auth_token and not _is_trusted_token_url(api_base, cfg.trusted_api_base):
                 st.error(
@@ -216,7 +232,7 @@ def main() -> None:
                     timeout=5.0,
                 )
                 p_resp.raise_for_status()
-                st.dataframe(pd.DataFrame(p_resp.json().get("clauses", [])))
+                st.dataframe(pd.DataFrame(p_resp.json().get("clauses", [])), width="stretch")
             except Exception as exc:
                 st.error(f"Start the API first (`make serve`): {exc}")
 
