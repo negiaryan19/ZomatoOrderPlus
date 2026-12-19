@@ -1,0 +1,6 @@
+{
+  "generation_id": "fc0b2dbf411c4c4d84e9bc23d45e5850",
+  "embedding_model_name": "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+  "num_clauses": 44,
+  "corpus_sha256": "37da44aa10c5ba748eaa21c1781d4401953340983279f1263b8806190f0843f0"
+}
