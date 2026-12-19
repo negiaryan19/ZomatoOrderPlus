@@ -9,6 +9,7 @@ services:
       PROJECT_ROOT: /app
       HOME: /home/orderpulse
       HF_HOME: /home/orderpulse/.cache/huggingface
+      HF_HUB_DISABLE_TELEMETRY: "1"
     volumes:
       - ./data:/app/data
       - ./artifacts:/app/artifacts

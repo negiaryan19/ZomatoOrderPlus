@@ -34,6 +34,7 @@ from orderpulse.evaluation.model_eval import compute_psi, run_model_evaluation
 from orderpulse.evaluation.ops_snapshot import (
     compute_zone_risk_summary,
     load_eval_reports,
+    pick_sample_delayed_order,
     read_recent_jsonl,
 )
 from orderpulse.evaluation.rag_eval import run_rag_evaluation
@@ -72,6 +73,9 @@ def test_generate_dev_orders_csv_and_tabular_baselines(tmp_path: Path) -> None:
     baselines = _train_tabular_baselines(train_df, test_df, pipeline)
     assert len(baselines) == 2
     assert float(str(baselines[0]["mae"])) > 0.0
+    for row in baselines:
+        sf_val = float(str(row["stormy_festival_mae"]))
+        assert np.isfinite(sf_val) and sf_val >= 0.0
 
 
 @pytest.mark.asyncio
@@ -422,6 +426,16 @@ def test_ollama_auto_discovery_and_ops_snapshot_and_dashboard(tmp_path: Path) ->
     zones = compute_zone_risk_summary(sample_df)
     assert zones.iloc[0]["orders"] == 2
     assert zones.iloc[0]["sla_breach_rate"] == pytest.approx(50.0)
+
+    assert pick_sample_delayed_order(pd.DataFrame()) == ("ZMT-CCU-20260621-000007", "CUS-00000774")
+    pick_df = pd.DataFrame(
+        [
+            {"order_id": "O-FAST", "customer_id": "C-1", "delay_min": 4},
+            {"order_id": "O-LATE", "customer_id": "C-2", "delay_min": 22},
+        ]
+    )
+    assert pick_sample_delayed_order(pick_df) == ("O-LATE", "C-2")
+    assert pick_sample_delayed_order(pick_df.iloc[:1]) == ("O-FAST", "C-1")
 
     jsonl_path = tmp_path / "ledger.jsonl"
     jsonl_path.write_text('{"id": 1}\nnot-json\n{"id": 2}\n', encoding="utf-8")

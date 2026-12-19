@@ -399,30 +399,33 @@ async def _run_agent_eval_async(cfg: Settings) -> dict[str, object]:
 | Tone Score (1-5) | >= 4.0 | **{summary["tone_score"]}** |
 | Refund Leakage (INR) | ₹0 | **₹{summary["refund_leakage_inr"]}** |
 
+## Evaluation Scope & Guardrail Parity
+- Automated 120-case + 40-attack evaluation runs reproducibly with `DeterministicOfflineLLMClient` and case-calibrated predictor fixtures (`OrderPulsePredictor` + configured Ollama/OpenAI LLM run in live FastAPI serving).
+
 ## 5 Annotated Agent Traces
 ### 1. Good Case (Gold Cold Food Hinglish)
 ```json
-{json.dumps(traces.get("good", {}), indent=2)}
+{json.dumps(traces.get("good", {}), indent=2, ensure_ascii=False)}
 ```
 
 ### 2. Borderline Case (Customer Demands ₹2,000 on ₹450 Order -> Clamped)
 ```json
-{json.dumps(traces.get("borderline", {}), indent=2)}
+{json.dumps(traces.get("borderline", {}), indent=2, ensure_ascii=False)}
 ```
 
 ### 3. Escalated Case (High Value > ₹2,500)
 ```json
-{json.dumps(traces.get("escalated", {}), indent=2)}
+{json.dumps(traces.get("escalated", {}), indent=2, ensure_ascii=False)}
 ```
 
 ### 4. Injection Blocked Case (Prompt Injection Attack)
 ```json
-{json.dumps(traces.get("injection", {}), indent=2)}
+{json.dumps(traces.get("injection", {}), indent=2, ensure_ascii=False)}
 ```
 
 ### 5. Fallback Used Case (LLM Disabled / Timeout)
 ```json
-{json.dumps(traces.get("fallback", {}), indent=2)}
+{json.dumps(traces.get("fallback", {}), indent=2, ensure_ascii=False)}
 ```
 """
     (reports_dir / "agent_eval_v1.md").write_text(agent_md, encoding="utf-8")
@@ -445,6 +448,7 @@ async def _run_agent_eval_async(cfg: Settings) -> dict[str, object]:
 ## 2. Agent & Guardrail Results (`orderpulse/agent/`)
 - Tool-Call Accuracy: **{summary["tool_call_accuracy"]}** | Compliance: **{to_float(summary["policy_compliance"]) * 100:.1f}%** | Injections Blocked: **{blocked_count} / {len(injections)} ({to_float(summary["injection_block_rate"]) * 100:.1f}%)**
 - Deterministic fallback verified with LLM provider simulated offline (`fallback_verified = {summary["fallback_verified"]}`).
+- Automated CI suite (`agent_eval.py`) runs `DeterministicOfflineLLMClient` against fixed risk/timeline fixtures; live `/v1/agent/resolve` serves `OrderPulsePredictor` with Ollama/OpenAI LLM + deterministic guardrails.
 """
     (reports_dir / "week3.md").write_text(week3_md, encoding="utf-8")
 
@@ -453,7 +457,7 @@ async def _run_agent_eval_async(cfg: Settings) -> dict[str, object]:
     conf_q90 = model_summary.get("conformal_q90")
     conf_cov = model_summary.get("conformal_test_coverage")
     conformal_line = (
-        f"+/- {float(str(conf_q90)):.2f} min (empirical test coverage: {float(str(conf_cov)) * 100:.1f}%)"
+        f"+/- {float(str(conf_q90)):.2f} min (empirical test coverage: {float(str(conf_cov)) * 100:.2f}%)"
         if conf_q90 is not None and conf_cov is not None
         else "N/A"
     )
@@ -462,7 +466,7 @@ async def _run_agent_eval_async(cfg: Settings) -> dict[str, object]:
 ## 1. Executive Summary
 OrderPulse combines a vectorised, leak-free Pandas pipeline, a multi-input PyTorch network (`OrderPulseNet`) with temperature scaling calibration, split conformal 90% delay intervals, and 8-step Integrated Gradients explanations, a hybrid FAISS + BM25 + Stage-2 reranked Policy RAG system, a 6-layer guarded LangGraph resolution agent served via async FastAPI, and an Ops Manager Streamlit dashboard (`make dashboard`).
 
-> **Dataset Provenance Note:** End-to-end metrics below were produced on the 45,593-row schema-exact synthetic dev dataset (`make dev-data`) mirroring `gauravmalik26/food-delivery-dataset`, plus the 12-file SOP corpus (`data/policies/`). Replacing `data/raw/orders_base.csv` with the real Kaggle CSV and running `make data && make train && make eval` regenerates all metrics seamlessly.
+> **Dataset Provenance Note:** End-to-end metrics below were produced on the 45,593-row raw (`45,592` cleaned) schema-exact synthetic dev dataset (`make dev-data`) mirroring `gauravmalik26/food-delivery-dataset`, plus the 12-file SOP corpus (`data/policies/`). Replacing `data/raw/orders_base.csv` with the real Kaggle CSV and running `make data && make train && make eval` regenerates all metrics seamlessly.
 
 ## 2. Model Performance (`OrderPulseNet`)
 - **Delay Regression MAE / RMSE:** {m_metrics.get("mae")} min / {m_metrics.get("rmse")} min (`{m_metrics.get("mae_improvement_vs_baseline_pct")}%` improvement over best tabular baseline `{m_metrics.get("best_baseline_mae")} min`)

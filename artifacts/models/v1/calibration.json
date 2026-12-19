@@ -1,8 +1,8 @@
 {
-  "temperature": 1.254201,
-  "bias": -0.396698,
+  "temperature": 1.255509,
+  "bias": -0.396123,
   "ece_before": 0.032528,
-  "ece_after": 0.011645,
+  "ece_after": 0.011681,
   "tau_star": 0.17,
   "conformal_q90": 4.3418,
   "conformal_coverage": 0.9
