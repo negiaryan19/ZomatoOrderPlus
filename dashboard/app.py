@@ -16,6 +16,7 @@ from orderpulse.config import get_settings
 from orderpulse.evaluation.ops_snapshot import (
     compute_zone_risk_summary,
     load_eval_reports,
+    parse_sse_resolution_events,
     pick_sample_delayed_order,
     read_recent_jsonl,
 )
@@ -71,6 +72,19 @@ def _is_trusted_token_url(target_url: str, trusted_base: str) -> bool:
     return parsed.scheme == "http" and (parsed.hostname in {"127.0.0.1", "localhost", "::1"})
 
 
+def _build_agent_headers(cust_id: str, auth_token: str) -> dict[str, str]:
+    """Build caller identity and optional HMAC-signed operator headers."""
+    headers = {"X-Customer-Id": cust_id}
+    if auth_token:
+        headers["Authorization"] = f"Bearer {auth_token}"
+        headers["X-Customer-Signature"] = hmac.new(
+            auth_token.encode("utf-8"),
+            cust_id.encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+    return headers
+
+
 def main() -> None:
     """Render the interactive OrderPulse Ops Manager console."""
     cfg = get_settings()
@@ -85,10 +99,18 @@ def main() -> None:
     )
 
     api_base = st.sidebar.text_input("OrderPulse API URL", value=cfg.trusted_api_base).rstrip("/")
+    st.sidebar.caption(f"Configured LLM provider: `{cfg.llm_provider}`")
     if st.sidebar.button("Check API Health"):
         try:
             resp = httpx.get(f"{api_base}/v1/health", timeout=2.0)
-            st.sidebar.success(resp.json())
+            resp.raise_for_status()
+            health_data = resp.json()
+            st.sidebar.success(health_data)
+            if isinstance(health_data, dict) and health_data.get("llm_backend"):
+                model_ver = health_data.get("model_version", "unknown")
+                st.sidebar.info(
+                    f"Active LLM: **{health_data['llm_backend']}** · Model: **{model_ver}**"
+                )
         except Exception as exc:
             st.sidebar.warning(f"API unreachable ({exc}); offline parquet views still work.")
 
@@ -188,36 +210,59 @@ def main() -> None:
         a_col1, a_col2 = st.columns(2)
         agent_oid = a_col1.text_input("Order ID", value=sample_order_id, key="agent_order_id")
         cust_id = a_col2.text_input("Customer ID", value=sample_customer_id)
-        if st.button("Run Guarded Resolution Agent"):
+        btn_sync, btn_stream = st.columns(2)
+        run_sync = btn_sync.button("Run Guarded Resolution Agent")
+        run_stream = btn_stream.button("Stream Resolution (SSE)")
+        if run_sync or run_stream:
             if cfg.api_auth_token and not _is_trusted_token_url(api_base, cfg.trusted_api_base):
                 st.error(
                     "Refusing to send API credentials to untrusted or non-HTTPS API URL. "
                     "Configure TRUSTED_API_BASE with HTTPS (or loopback HTTP for local dev)."
                 )
             else:
+                headers = _build_agent_headers(cust_id, cfg.api_auth_token)
+                agent_payload = {
+                    "order_id": agent_oid,
+                    "customer_id": cust_id,
+                    "channel": "chat",
+                    "message": cust_msg,
+                }
                 try:
-                    headers = {"X-Customer-Id": cust_id}
-                    if cfg.api_auth_token:
-                        tok = cfg.api_auth_token
-                        headers["Authorization"] = f"Bearer {tok}"
-                        headers["X-Customer-Signature"] = hmac.new(
-                            tok.encode("utf-8"),
-                            cust_id.encode("utf-8"),
-                            hashlib.sha256,
-                        ).hexdigest()
-                    resp = httpx.post(
-                        f"{api_base}/v1/agent/resolve",
-                        headers=headers,
-                        json={
-                            "order_id": agent_oid,
-                            "customer_id": cust_id,
-                            "channel": "chat",
-                            "message": cust_msg,
-                        },
-                        timeout=10.0,
-                    )
-                    resp.raise_for_status()
-                    st.json(resp.json())
+                    if run_sync:
+                        resp = httpx.post(
+                            f"{api_base}/v1/agent/resolve",
+                            headers=headers,
+                            json=agent_payload,
+                            timeout=10.0,
+                        )
+                        resp.raise_for_status()
+                        st.json(resp.json())
+                    else:
+                        stream_box = st.empty()
+                        stream_tokens: list[str] = []
+                        final_meta: dict[str, object] | None = None
+                        stream_err: str | None = None
+                        with httpx.stream(
+                            "POST",
+                            f"{api_base}/v1/agent/resolve/stream",
+                            headers=headers,
+                            json=agent_payload,
+                            timeout=10.0,
+                        ) as s_resp:
+                            s_resp.raise_for_status()
+                            for raw_line in s_resp.iter_lines():
+                                tok_txt, ev_final, ev_err = parse_sse_resolution_events([raw_line])
+                                if tok_txt:
+                                    stream_tokens.append(tok_txt)
+                                    stream_box.markdown(" ".join(stream_tokens))
+                                if ev_final is not None:
+                                    final_meta = ev_final
+                                if ev_err is not None:
+                                    stream_err = ev_err
+                        if stream_err is not None:
+                            st.error(stream_err)
+                        elif final_meta is not None:
+                            st.json(final_meta)
                 except Exception as exc:
                     st.error(f"Start the API first (`make serve`): {exc}")
 
