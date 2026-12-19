@@ -259,6 +259,7 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
             model_version=f"orderpulse-net-{ctx.predictor.bundle.version}",
             policy_clauses=len(ctx.retriever.known_clause_ids),
             uptime_s=uptime,
+            llm_backend=type(ctx.llm_client).__name__,
         )
 
     @application.get("/metrics")

@@ -128,6 +128,7 @@ async def test_fastapi_endpoints_and_streaming(sample_raw_csv: Path, tmp_path: P
             h_resp = await client.get("/v1/health")
             assert h_resp.status_code == 200
             assert h_resp.json()["status"] == "ok"
+            assert h_resp.json()["llm_backend"] == type(container.llm_client).__name__
 
             m_resp = await client.get("/metrics")
             assert m_resp.status_code == 200
