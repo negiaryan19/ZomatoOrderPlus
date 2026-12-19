@@ -3,35 +3,35 @@
   "best_alpha": 0.5,
   "best_recall_at_3": 0.975,
   "best_mrr": 0.9,
-  "p95_latency_ms": 18.39,
+  "p95_latency_ms": 10.1,
   "alpha_sweep": [
     {
       "alpha": 0.0,
       "recall_at_3": 0.9417,
       "hit_rate_at_3": 0.9667,
       "mrr": 0.8806,
-      "p95_latency_ms": 15.12
+      "p95_latency_ms": 14.43
     },
     {
       "alpha": 0.5,
       "recall_at_3": 0.975,
       "hit_rate_at_3": 1.0,
       "mrr": 0.9,
-      "p95_latency_ms": 18.39
+      "p95_latency_ms": 10.1
     },
     {
       "alpha": 0.7,
       "recall_at_3": 0.9667,
       "hit_rate_at_3": 0.9833,
       "mrr": 0.9125,
-      "p95_latency_ms": 39.11
+      "p95_latency_ms": 10.43
     },
     {
       "alpha": 1.0,
       "recall_at_3": 0.9333,
       "hit_rate_at_3": 0.95,
       "mrr": 0.9097,
-      "p95_latency_ms": 26.55
+      "p95_latency_ms": 9.88
     }
   ]
 }

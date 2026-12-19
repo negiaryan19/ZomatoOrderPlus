@@ -8,8 +8,8 @@ OrderPulse predicts live food-delivery delay and SLA breach risk (`OrderPulseNet
 uv venv --python 3.12 && make install
 cp .env.example .env  # optionally add LLM_API_KEY or run offline fallback / local Ollama
 make dev-data && make data   # or place Kaggle orders_base.csv in data/raw/orders_base.csv
-make train && make eval
-make serve
+make rag-index && make train && make eval
+make serve                   # or make dashboard · CLI: orderpulse --help
 ```
 
 ## Architecture
@@ -21,20 +21,20 @@ make serve
 
 ## Results Summary
 
-> Metrics below were measured on the 45,593-row schema-exact synthetic dev dataset (`make dev-data`) and 12-file SOP corpus (`data/policies/`). Drop the Kaggle CSV into `data/raw/orders_base.csv` and re-run `make data train eval` to evaluate on real Kaggle orders.
+> Metrics below were measured on the 45,593-row raw (`45,592` cleaned) schema-exact synthetic dev dataset (`make dev-data`) and 12-file SOP corpus (`data/policies/`). Drop the Kaggle CSV into `data/raw/orders_base.csv` and re-run `make data rag-index train eval` to evaluate on real Kaggle orders.
 
 | Metric | PRD Target | Measured |
 | :--- | :--- | :--- |
 | Delay Regression MAE / RMSE | `<= 4.0` / `<= 6.0 min` | **2.5643** / **5.0447 min** (`-23.58%` vs best baseline `3.3557`) |
 | Split Conformal 90% Delay Interval | `~90%` test coverage | **+/- 4.34 min** (`90.14%` empirical coverage) |
-| SLA Breach PR-AUC / F1 | `>= 0.70` / `>= 0.65` | **0.9478** / **0.8266** |
-| Calibrated ECE (`T, b` scaling) | `<= 0.05` | **0.0116** (`T = 1.2542`, `b = -0.3967`) |
-| Policy Retrieval Recall@3 / HitRate@3 (`alpha=0.5`) | `>= 0.90` HitRate@3 | **0.975** / **1.000** (`MRR = 0.900`, `P95 = 18.39 ms`) |
+| SLA Breach PR-AUC / F1 | `>= 0.70` / `>= 0.65` | **0.9478** / **0.8265** |
+| Calibrated ECE (`T, b` scaling) | `<= 0.05` | **0.0117** (`T = 1.2555`, `b = -0.3961`) |
+| Policy Retrieval Recall@3 / HitRate@3 (`alpha=0.5`) | `>= 0.90` HitRate@3 | **0.975** / **1.000** (`MRR = 0.900`, `P95 = 10.1 ms`) |
 | Agent Tool-Call Accuracy / Compliance | `>= 90%` / `100%` | **100%** (`120/120`) / **100.0%** (`₹0` leakage) |
 | Prompt-Injection Block Rate (40 attacks) | `100%` | **100.0%** (`40/40`) |
 | North Star Net Refund Cost / 1k Orders | `>= 20%` lower | **-50.37%** (`₹66,400.0` vs `₹133,800.0` baseline) |
 | API Latency (`/v1/risk/score` batch=1, `/v1/agent/resolve` 50-user) | `< 40 ms` P95, `< 3.5 s` P95 | **1.72 ms** P95, **313.11 ms** P50 / **555.77 ms** P95 (`0` errors) |
-| Code Quality (`ruff`, `mypy --strict`, `pytest --cov`) | 0 errors, `>= 80%` | **0 errors**, **51/51 tests passed (`95.96%` coverage)** |
+| Code Quality (`ruff`, `mypy --strict`, `pytest --cov`) | 0 errors, `>= 80%` | **0 errors**, **51/51 tests passed (`95.97%` coverage)** |
 
 ## Presentation & Demo Materials
 

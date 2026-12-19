@@ -6,7 +6,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PROJECT_ROOT=/app \
     HOME=/home/orderpulse \
-    HF_HOME=/home/orderpulse/.cache/huggingface
+    HF_HOME=/home/orderpulse/.cache/huggingface \
+    HF_HUB_DISABLE_TELEMETRY=1
 
 RUN apt-get update && apt-get install -y --no-install-recommends build-essential && rm -rf /var/lib/apt/lists/* \
     && groupadd --system orderpulse \
