@@ -14,6 +14,7 @@ API_PORT=18000
 HF_HUB_DISABLE_TELEMETRY=1 .venv/bin/uvicorn orderpulse.api.main:app --host 127.0.0.1 --port $API_PORT
 
 # Terminal 2 — Start Streamlit Ops Manager Console (connects to API_PORT above)
+API_PORT=18000
 TRUSTED_API_BASE="http://127.0.0.1:${API_PORT}" .venv/bin/streamlit run dashboard/app.py --server.port 8501
 ```
 
@@ -25,6 +26,7 @@ TRUSTED_API_BASE="http://127.0.0.1:${API_PORT}" .venv/bin/streamlit run dashboar
 - Verify service readiness:
 
 ```bash
+API_PORT="${API_PORT:-18000}"
 curl -s http://127.0.0.1:${API_PORT}/v1/health | python3 -m json.tool
 ```
 
