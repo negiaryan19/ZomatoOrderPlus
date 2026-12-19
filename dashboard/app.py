@@ -263,6 +263,10 @@ def main() -> None:
                             st.error(stream_err)
                         elif final_meta is not None:
                             st.json(final_meta)
+                        else:
+                            st.error(
+                                "Incomplete SSE stream: response ended before a final resolution event arrived."
+                            )
                 except Exception as exc:
                     st.error(f"Start the API first (`make serve`): {exc}")
 

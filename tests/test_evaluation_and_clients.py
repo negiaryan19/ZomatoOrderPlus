@@ -814,3 +814,18 @@ def test_model_and_agent_evaluations_and_dashboard_actions(
         assert not at.exception
         assert len(seen_auth_headers) == pre_count
         assert any("untrusted" in err.value.lower() for err in at.error)
+
+    class _IncompleteStreamResp(_MockStreamResp):
+        def iter_lines(self) -> list[str]:
+            return ['data: {"type": "token", "text": "partial "}']
+
+    with (
+        patch("httpx.get", side_effect=_mock_get),
+        patch("httpx.post", side_effect=_mock_post),
+        patch("httpx.stream", side_effect=lambda *a, **kw: _IncompleteStreamResp(str(a[1]))),
+    ):
+        at_inc = AppTest.from_file(str(dashboard_file)).run(timeout=20)
+        next(b for b in at_inc.button if b.label == "Stream Resolution (SSE)").click()
+        at_inc.run(timeout=20)
+        assert not at_inc.exception
+        assert any("incomplete sse stream" in err.value.lower() for err in at_inc.error)
