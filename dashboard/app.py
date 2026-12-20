@@ -360,11 +360,9 @@ def main() -> None:
     with tab_ledger:
         col_l, col_r = st.columns(2)
         with col_l:
-            sqlite_path = artifacts_dir / "orderpulse.db"
-            sqlite_rows = read_recent_sqlite_ledger(sqlite_path, limit=30)
-            if sqlite_rows:
+            if cfg.ledger_backend == "sqlite":
                 st.subheader("Recent Credit Ledger (`artifacts/orderpulse.db`)")
-                ledger_rows = sqlite_rows
+                ledger_rows = read_recent_sqlite_ledger(artifacts_dir / "orderpulse.db", limit=30)
             else:
                 st.subheader("Recent Credit Ledger (`artifacts/credit_ledger.jsonl`)")
                 ledger_rows = read_recent_jsonl(artifacts_dir / "credit_ledger.jsonl", limit=30)

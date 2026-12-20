@@ -35,6 +35,7 @@ from orderpulse.core.logging import get_logger, get_trace_id, set_trace_id
 from orderpulse.core.schemas import OrderFeatures, RiskPrediction, to_int
 
 _logger = get_logger("orderpulse.api.main")
+_DEV_OPERATOR_TOKEN = "orderpulse-local-dev-token"
 
 _REQ_COUNTER = Counter(
     "orderpulse_http_requests_total",
@@ -139,8 +140,14 @@ def _authorize_agent_caller(
             break
 
     expected_token = ctx.settings.api_auth_token.strip()
+    is_prod = ctx.settings.app_env.strip().lower() == "production"
+    operator_token_allowed = bool(expected_token) and not (
+        is_prod and expected_token == _DEV_OPERATOR_TOKEN
+    )
     operator_auth = bool(
-        expected_token and supplied_token and hmac.compare_digest(supplied_token, expected_token)
+        operator_token_allowed
+        and supplied_token
+        and hmac.compare_digest(supplied_token, expected_token)
     )
 
     if bound_customer is None and not operator_auth:
@@ -191,8 +198,14 @@ def _authorize_operator(request: Request, ctx: AppContainer) -> None:
         supplied_token = api_key_header.strip()
 
     expected_token = ctx.settings.api_auth_token.strip()
+    is_prod = ctx.settings.app_env.strip().lower() == "production"
     if not supplied_token:
         raise HTTPException(status_code=401, detail="Missing operator authentication token")
+    if is_prod and expected_token == _DEV_OPERATOR_TOKEN:
+        raise HTTPException(
+            status_code=403,
+            detail="Default development operator token is disabled in production",
+        )
     if not expected_token or not hmac.compare_digest(supplied_token, expected_token):
         raise HTTPException(
             status_code=403,
