@@ -83,6 +83,7 @@ class HealthResponse(BaseModel):
     model_version: str
     policy_clauses: int
     uptime_s: float
+    llm_backend: str = "unknown"
 
 
 class ErrorResponse(BaseModel):

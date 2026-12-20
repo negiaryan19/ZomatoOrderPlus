@@ -1,6 +1,7 @@
 """Pure typed Ops Manager aggregation helpers powering the Streamlit risk & audit dashboard."""
 
 import json
+from collections.abc import Iterable
 from pathlib import Path
 from typing import cast
 
@@ -88,3 +89,35 @@ def load_eval_reports(reports_dir: Path) -> dict[str, dict[str, object]]:
         if p.exists():
             loaded[name] = cast(dict[str, object], json.loads(p.read_text(encoding="utf-8")))
     return loaded
+
+
+def parse_sse_resolution_events(
+    lines: Iterable[str],
+) -> tuple[str, dict[str, object] | None, str | None]:
+    """Parse SSE ``data:`` lines from ``/v1/agent/resolve/stream`` into text, final payload, and error."""
+    tokens: list[str] = []
+    final_payload: dict[str, object] | None = None
+    error_detail: str | None = None
+
+    for raw in lines:
+        stripped = raw.strip()
+        if not stripped.startswith("data:"):
+            continue
+        body = stripped[5:].strip()
+        if not body:
+            continue
+        try:
+            event = json.loads(body)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        ev_type = event.get("type")
+        if ev_type == "token":
+            tokens.append(str(event.get("text", "")))
+        elif ev_type == "final":
+            final_payload = cast(dict[str, object], event)
+        elif ev_type == "error":
+            error_detail = str(event.get("detail") or "Stream resolution failed")
+
+    return "".join(tokens).strip(), final_payload, error_detail

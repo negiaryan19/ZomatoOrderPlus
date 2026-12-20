@@ -34,6 +34,7 @@ from orderpulse.evaluation.model_eval import compute_psi, run_model_evaluation
 from orderpulse.evaluation.ops_snapshot import (
     compute_zone_risk_summary,
     load_eval_reports,
+    parse_sse_resolution_events,
     pick_sample_delayed_order,
     read_recent_jsonl,
 )
@@ -437,6 +438,24 @@ def test_ollama_auto_discovery_and_ops_snapshot_and_dashboard(tmp_path: Path) ->
     assert pick_sample_delayed_order(pick_df) == ("O-LATE", "C-2")
     assert pick_sample_delayed_order(pick_df.iloc[:1]) == ("O-FAST", "C-1")
 
+    txt, fin, err = parse_sse_resolution_events(
+        [
+            "",
+            ": keep-alive",
+            "data: {bad json",
+            'data: {"type": "token", "text": "Maafi "}',
+            'data: {"type": "token", "text": "chahte hain! "}',
+            'data: {"type": "final", "decision": "ISSUE_CREDIT", "credit_inr": 64}',
+        ]
+    )
+    assert txt == "Maafi chahte hain!"
+    assert fin == {"type": "final", "decision": "ISSUE_CREDIT", "credit_inr": 64}
+    assert err is None
+    _, _, err_only = parse_sse_resolution_events(
+        ['data: {"type": "error", "detail": "stream boom"}']
+    )
+    assert err_only == "stream boom"
+
     jsonl_path = tmp_path / "ledger.jsonl"
     jsonl_path.write_text('{"id": 1}\nnot-json\n{"id": 2}\n', encoding="utf-8")
     recs = read_recent_jsonl(jsonl_path, limit=5)
@@ -678,7 +697,15 @@ def test_model_and_agent_evaluations_and_dashboard_actions(
         hit_routes.append(("GET", url))
         if not url.endswith("/v1/health"):
             raise AssertionError(f"Unexpected GET URL: {url}")
-        return httpx.Response(200, json={"status": "ok"}, request=httpx.Request("GET", url))
+        return httpx.Response(
+            200,
+            json={
+                "status": "ok",
+                "model_version": "orderpulse-net-v1",
+                "llm_backend": "DeterministicOfflineLLMClient",
+            },
+            request=httpx.Request("GET", url),
+        )
 
     def _mock_post(url: str, **kwargs: object) -> httpx.Response:
         hit_routes.append(("POST", url))
@@ -713,10 +740,38 @@ def test_model_and_agent_evaluations_and_dashboard_actions(
             )
         raise AssertionError(f"Unexpected POST URL: {url}")
 
+    class _MockStreamResp:
+        def __init__(self, url: str) -> None:
+            self._url = url
+
+        def __enter__(self) -> "_MockStreamResp":
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            _ = args
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def iter_lines(self) -> list[str]:
+            return [
+                'data: {"type": "token", "text": "Maafi "}',
+                'data: {"type": "token", "text": "credit added "}',
+                'data: {"type": "final", "decision": "ISSUE_CREDIT", "credit_inr": 64}',
+            ]
+
+    def _mock_stream(method: str, url: str, **kwargs: object) -> _MockStreamResp:
+        hit_routes.append((method, url))
+        hdrs = kwargs.get("headers")
+        auth_val = hdrs.get("Authorization") if isinstance(hdrs, dict) else None
+        seen_auth_headers.append((url, str(auth_val) if auth_val is not None else None))
+        return _MockStreamResp(url)
+
     dashboard_file = Path(__file__).resolve().parent.parent / "dashboard" / "app.py"
     with (
         patch("httpx.get", side_effect=_mock_get),
         patch("httpx.post", side_effect=_mock_post),
+        patch("httpx.stream", side_effect=_mock_stream),
     ):
         at = AppTest.from_file(str(dashboard_file)).run(timeout=20)
         assert not at.exception
@@ -729,6 +784,7 @@ def test_model_and_agent_evaluations_and_dashboard_actions(
             ("Check API Health", "/v1/health"),
             ("Score Order Risk", "/v1/risk/score"),
             ("Run Guarded Resolution Agent", "/v1/agent/resolve"),
+            ("Stream Resolution (SSE)", "/v1/agent/resolve/stream"),
             ("Search Policy Clauses", "/v1/policy/search"),
         ):
             matches = [b for b in at.button if b.label == label]
@@ -739,9 +795,10 @@ def test_model_and_agent_evaluations_and_dashboard_actions(
             assert any(u.endswith(expected_suffix) for _, u in hit_routes)
             if label == "Check API Health":
                 assert len(at.sidebar.success) >= 1
+                assert len(at.sidebar.info) >= 1
             elif label == "Score Order Risk":
                 assert len(at.success) >= 1
-            elif label == "Run Guarded Resolution Agent":
+            elif label in {"Run Guarded Resolution Agent", "Stream Resolution (SSE)"}:
                 assert len(at.json) >= 1
             elif label == "Search Policy Clauses":
                 assert len(at.dataframe) >= 1
@@ -757,3 +814,18 @@ def test_model_and_agent_evaluations_and_dashboard_actions(
         assert not at.exception
         assert len(seen_auth_headers) == pre_count
         assert any("untrusted" in err.value.lower() for err in at.error)
+
+    class _IncompleteStreamResp(_MockStreamResp):
+        def iter_lines(self) -> list[str]:
+            return ['data: {"type": "token", "text": "partial "}']
+
+    with (
+        patch("httpx.get", side_effect=_mock_get),
+        patch("httpx.post", side_effect=_mock_post),
+        patch("httpx.stream", side_effect=lambda *a, **kw: _IncompleteStreamResp(str(a[1]))),
+    ):
+        at_inc = AppTest.from_file(str(dashboard_file)).run(timeout=20)
+        next(b for b in at_inc.button if b.label == "Stream Resolution (SSE)").click()
+        at_inc.run(timeout=20)
+        assert not at_inc.exception
+        assert any("incomplete sse stream" in err.value.lower() for err in at_inc.error)
