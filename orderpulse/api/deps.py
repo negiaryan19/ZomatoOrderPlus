@@ -15,6 +15,7 @@ from orderpulse.agent.llm_client import (
     DeterministicOfflineLLMClient,
     OpenAICompatibleLLMClient,
 )
+from orderpulse.agent.storage import SQLiteLedgerRepository
 from orderpulse.agent.tools import AgentToolkit, OrderStore
 from orderpulse.config import Settings, get_settings
 from orderpulse.core.logging import configure_logging, get_logger
@@ -172,17 +173,24 @@ def create_app_container(
         embedding_model_name=cfg.embedding_model_name,
     )
 
+    ledger_storage = (
+        SQLiteLedgerRepository(artifacts_dir / "orderpulse.db")
+        if cfg.ledger_backend == "sqlite"
+        else None
+    )
     store = (
         OrderStore.from_processed_dir(
             processed_dir=processed_dir,
             ledger_path=artifacts_dir / "credit_ledger.jsonl",
             allow_synthetic_orders=cfg.allow_synthetic_orders,
+            storage=ledger_storage,
         )
         if (processed_dir / "features.parquet").exists()
         else OrderStore(
             features_df=pd.DataFrame(),
             ledger_path=artifacts_dir / "credit_ledger.jsonl",
             allow_synthetic_orders=cfg.allow_synthetic_orders,
+            storage=ledger_storage,
         )
     )
 

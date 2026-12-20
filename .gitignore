@@ -29,3 +29,6 @@ data/processed/*.sha256
 runs/
 *.log
 artifacts/*.jsonl
+artifacts/*.db
+artifacts/*.db-wal
+artifacts/*.db-shm
