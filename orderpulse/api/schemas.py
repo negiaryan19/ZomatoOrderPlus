@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from orderpulse.core.schemas import PolicyChunk
 
@@ -130,3 +130,50 @@ class PolicySearchResponse(BaseModel):
 
     clauses: list[PolicyChunk]
     latency_ms: float = Field(ge=0.0)
+
+
+class EscalationTicketResponse(BaseModel):
+    """Representation of a human-in-the-loop escalation ticket."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    escalation_ticket_id: str
+    order_id: str
+    action: str
+    clauses: list[str]
+    reasoning: str
+    status: Literal["PENDING", "RESOLVED"]
+    created_at: str
+    resolved_at: str | None = None
+    resolution_action: str | None = None
+    approved_credit_inr: int = 0
+    operator_id: str | None = None
+    operator_note: str | None = None
+
+
+class EscalationListResponse(BaseModel):
+    """Response body for ``GET /v1/escalations``."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    tickets: list[EscalationTicketResponse]
+    total: int
+
+
+class EscalationResolveRequest(BaseModel):
+    """Request body for ``POST /v1/escalations/{ticket_id}/resolve``."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    resolution_action: Literal["APPROVE_CREDIT", "REJECT", "DISMISS"]
+    approved_credit_inr: int = Field(default=0, ge=0, le=5000)
+    operator_id: str = Field(min_length=2, max_length=64)
+    note: str = Field(default="", max_length=500)
+
+    @model_validator(mode="after")
+    def _validate_credit_for_action(self) -> "EscalationResolveRequest":
+        if self.resolution_action == "APPROVE_CREDIT" and self.approved_credit_inr <= 0:
+            raise ValueError("APPROVE_CREDIT requires approved_credit_inr > 0")
+        if self.resolution_action != "APPROVE_CREDIT" and self.approved_credit_inr != 0:
+            raise ValueError("approved_credit_inr must be 0 unless APPROVE_CREDIT is chosen")
+        return self
