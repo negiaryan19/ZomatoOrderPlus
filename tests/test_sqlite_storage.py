@@ -186,3 +186,111 @@ def test_in_memory_and_jsonl_escalation_fallback(tmp_path: Path) -> None:
         store.resolve_escalation("ESC-NOPE", "DISMISS", 0, "ops-mem")
     with pytest.raises(ValueError, match="already resolved"):
         store.resolve_escalation("ESC-M1", "REJECT", 0, "ops-mem")
+
+
+def test_operator_credit_above_500_shared_replay_and_legacy_jsonl_import(
+    tmp_path: Path,
+) -> None:
+    """Cover >500 INR operator credits, cross-worker replay hydration, and one-time JSONL import."""
+    import json
+
+    jsonl_path = tmp_path / "credit_ledger.jsonl"
+    jsonl_path.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "ledger_id": "LDG-LEG-1",
+                        "operation_id": "leg-op-1",
+                        "order_id": "O-LEG-1",
+                        "action": "ISSUE_CREDIT",
+                        "credit_inr": 70,
+                    }
+                ),
+                json.dumps(
+                    {
+                        "order_id": "O-LEG-2",
+                        "action": "ISSUE_CREDIT",
+                        "credit_inr": 45,
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    db_path = tmp_path / "upgrade.db"
+    df = pd.DataFrame(
+        [
+            {"order_id": "O-LEG-1", "customer_id": "C-1"},
+            {"order_id": "O-LEG-2", "customer_id": "C-2"},
+            {"order_id": "O-HIGH", "customer_id": "C-3"},
+            {"order_id": "O-SHARED", "customer_id": "C-4"},
+        ]
+    )
+
+    repo_a = SQLiteLedgerRepository(db_path)
+    store_a = OrderStore(features_df=df, ledger_path=jsonl_path, storage=repo_a)
+    assert store_a.get_order_credit_total("O-LEG-1") == 70
+    assert store_a.get_order_credit_total("O-LEG-2") == 45
+    assert store_a.get_committed_credit("leg-op-1") is not None
+
+    # Worker B opening same DB and legacy JSONL must not double-import records lacking IDs
+    repo_b = SQLiteLedgerRepository(db_path)
+    store_b = OrderStore(features_df=df, ledger_path=jsonl_path, storage=repo_b)
+    assert store_b.get_order_credit_total("O-LEG-1") == 70
+    assert store_b.get_order_credit_total("O-LEG-2") == 45
+    assert len(store_b.credit_ledger) == 2
+
+    # Worker A commits an autonomous credit; Worker B hydrates replay result from SQLite
+    assert store_a.record_ledger_entry(
+        {
+            "ledger_id": "LDG-SHARED-1",
+            "operation_id": "shared-op-1",
+            "order_id": "O-SHARED",
+            "action": "ISSUE_CREDIT",
+            "credit_inr": 85,
+        }
+    )
+    assert not store_a.record_ledger_entry(
+        {
+            "ledger_id": "LDG-SHARED-DUP",
+            "operation_id": "shared-op-1",
+            "order_id": "O-SHARED",
+            "action": "ISSUE_CREDIT",
+            "credit_inr": 85,
+        }
+    )
+    replayed_b = store_b.get_committed_credit("shared-op-1")
+    assert replayed_b is not None
+    assert replayed_b.ledger_id == "LDG-SHARED-1"
+    assert replayed_b.final_credit_inr == 85
+    op_b = store_b.get_committed_operation("shared-op-1")
+    assert op_b is not None
+
+    # Permitted operator credit >500 INR commits, succeeds, and reloads cleanly across restart
+    store_a.record_escalation(
+        {
+            "escalation_ticket_id": "ESC-BIG",
+            "order_id": "O-HIGH",
+            "action": "ESCALATE",
+            "clauses": ["ESC-1.1"],
+            "reasoning": "Party order >2500",
+        }
+    )
+    resolved = store_a.resolve_escalation(
+        ticket_id="ESC-BIG",
+        resolution_action="APPROVE_CREDIT",
+        approved_credit_inr=1200,
+        operator_id="ops-director",
+        note="Approved full item refund",
+    )
+    assert resolved["approved_credit_inr"] == 1200
+    assert store_a.get_order_credit_total("O-HIGH") == 1200
+    repo_a.close()
+    repo_b.close()
+
+    repo_reload = SQLiteLedgerRepository(db_path)
+    store_reload = OrderStore(features_df=df, storage=repo_reload)
+    assert store_reload.get_order_credit_total("O-HIGH") == 1200
+    repo_reload.close()
