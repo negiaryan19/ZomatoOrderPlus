@@ -1,6 +1,7 @@
 """Centralized configuration loaded from environment variables and `.env`."""
 
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -73,6 +74,7 @@ class Settings(BaseSettings):
     api_customer_tokens: dict[str, str] = Field(default_factory=dict)
     trusted_api_base: str = "http://127.0.0.1:8000"
     allow_synthetic_orders: bool = False
+    ledger_backend: Literal["sqlite", "jsonl"] = "sqlite"
     app_env: str = "development"
     log_level: str = "INFO"
 

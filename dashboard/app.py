@@ -12,6 +12,7 @@ import httpx
 import pandas as pd
 import streamlit as st
 
+from orderpulse.agent.storage import read_recent_sqlite_ledger
 from orderpulse.config import get_settings
 from orderpulse.evaluation.ops_snapshot import (
     compute_zone_risk_summary,
@@ -128,11 +129,12 @@ def main() -> None:
     k3.metric("Refund Leakage", f"₹{leakage_val}" if leakage_val is not None else "N/A")
     k4.metric("North Star Savings", f"{agent_rep.get('north_star_reduction_pct', 'N/A')}%")
 
-    tab_map, tab_risk, tab_agent, tab_ledger = st.tabs(
+    tab_map, tab_risk, tab_agent, tab_escalations, tab_ledger = st.tabs(
         [
             "Zone Risk Heatmap",
             "Live Risk + Conformal Scorer",
             "Guarded Agent Tester",
+            "Escalation Queue",
             "Credit Ledger & Eval Benchmarks",
         ]
     )
@@ -285,11 +287,87 @@ def main() -> None:
             except Exception as exc:
                 st.error(f"Start the API first (`make serve`): {exc}")
 
+    with tab_escalations:
+        st.subheader("Human-in-the-Loop Escalation Queue (`GET /v1/escalations`)")
+        esc_status = st.selectbox("Escalation Status", ["PENDING", "RESOLVED", "All"])
+        if st.button("Load Escalation Queue"):
+            if cfg.api_auth_token and not _is_trusted_token_url(api_base, cfg.trusted_api_base):
+                st.error("Refusing to send operator credentials to untrusted or non-HTTPS API URL.")
+            else:
+                op_headers = (
+                    {"Authorization": f"Bearer {cfg.api_auth_token}"} if cfg.api_auth_token else {}
+                )
+                params: dict[str, str | int] = {"limit": 50}
+                if esc_status != "All":
+                    params["status"] = esc_status
+                try:
+                    e_resp = httpx.get(
+                        f"{api_base}/v1/escalations",
+                        headers=op_headers,
+                        params=params,
+                        timeout=5.0,
+                    )
+                    e_resp.raise_for_status()
+                    tickets = e_resp.json().get("tickets", [])
+                    if tickets:
+                        st.dataframe(pd.DataFrame(tickets), width="stretch")
+                    else:
+                        st.info("No escalation tickets matching this filter.")
+                except Exception as exc:
+                    st.error(f"Start the API first (`make serve`): {exc}")
+
+        st.divider()
+        with st.form("escalation_resolve_form"):
+            e1, e2, e3 = st.columns(3)
+            esc_ticket_id = e1.text_input("Escalation Ticket ID", value="")
+            esc_action = e2.selectbox("Resolution Action", ["APPROVE_CREDIT", "REJECT", "DISMISS"])
+            esc_credit = int(
+                e3.number_input("Approved Credit (INR)", min_value=0, max_value=5000, value=0)
+            )
+            op_id = e1.text_input("Operator ID", value="ops-manager-1")
+            op_note = e2.text_input("Operator Note", value="Reviewed delay and invoice evidence")
+            submit_esc = st.form_submit_button("Submit Escalation Decision")
+
+        if submit_esc:
+            if not esc_ticket_id.strip():
+                st.error("Enter a valid Escalation Ticket ID.")
+            elif cfg.api_auth_token and not _is_trusted_token_url(api_base, cfg.trusted_api_base):
+                st.error("Refusing to send operator credentials to untrusted or non-HTTPS API URL.")
+            else:
+                op_headers = (
+                    {"Authorization": f"Bearer {cfg.api_auth_token}"} if cfg.api_auth_token else {}
+                )
+                try:
+                    r_esc = httpx.post(
+                        f"{api_base}/v1/escalations/{esc_ticket_id.strip()}/resolve",
+                        headers=op_headers,
+                        json={
+                            "resolution_action": esc_action,
+                            "approved_credit_inr": esc_credit
+                            if esc_action == "APPROVE_CREDIT"
+                            else 0,
+                            "operator_id": op_id,
+                            "note": op_note,
+                        },
+                        timeout=5.0,
+                    )
+                    r_esc.raise_for_status()
+                    st.success(f"Escalation {esc_ticket_id.strip()} resolved.")
+                    st.json(r_esc.json())
+                except Exception as exc:
+                    st.error(f"Could not resolve escalation: {exc}")
+
     with tab_ledger:
         col_l, col_r = st.columns(2)
         with col_l:
-            st.subheader("Recent Credit Ledger (`artifacts/credit_ledger.jsonl`)")
-            ledger_rows = read_recent_jsonl(artifacts_dir / "credit_ledger.jsonl", limit=30)
+            sqlite_path = artifacts_dir / "orderpulse.db"
+            sqlite_rows = read_recent_sqlite_ledger(sqlite_path, limit=30)
+            if sqlite_rows:
+                st.subheader("Recent Credit Ledger (`artifacts/orderpulse.db`)")
+                ledger_rows = sqlite_rows
+            else:
+                st.subheader("Recent Credit Ledger (`artifacts/credit_ledger.jsonl`)")
+                ledger_rows = read_recent_jsonl(artifacts_dir / "credit_ledger.jsonl", limit=30)
             st.dataframe(pd.DataFrame(ledger_rows), width="stretch")
         with col_r:
             st.subheader("Recent PII-Masked Audit Log (`artifacts/audit_log.jsonl`)")

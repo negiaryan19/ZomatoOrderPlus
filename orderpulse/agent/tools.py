@@ -11,6 +11,7 @@ from typing import Literal, cast
 import pandas as pd
 from pydantic import BaseModel, ConfigDict, Field
 
+from orderpulse.agent.storage import LedgerRepository
 from orderpulse.core.logging import get_logger
 from orderpulse.core.protocols import ActionExecutor, Predictor, Retriever
 from orderpulse.core.schemas import (
@@ -155,6 +156,7 @@ class OrderStore:
         tickets_df: pd.DataFrame | None = None,
         ledger_path: Path | None = None,
         allow_synthetic_orders: bool = False,
+        storage: LedgerRepository | None = None,
     ) -> None:
         """Index order records by ``order_id`` for O(1) async/sync lookup."""
         self.allow_synthetic_orders = allow_synthetic_orders
@@ -182,24 +184,29 @@ class OrderStore:
             self.gold_customers = set(gold_rows.astype(str))
 
         self.ledger_path = ledger_path
+        self.storage = storage
         self._ledger_lock = threading.Lock()
         self.credit_ledger: list[dict[str, object]] = []
         self._credit_ops: dict[str, ActionResult] = {}
         self._committed_ops: dict[str, dict[str, object]] = {}
         self._order_credit_total: dict[str, int] = {}
-        if ledger_path is not None and ledger_path.exists():
-            for ledger_rec in _sanitize_jsonl_tail(ledger_path):
-                self.credit_ledger.append(ledger_rec)
-                credit_amt = to_int(ledger_rec.get("credit_inr"), 0)
-                oid = str(ledger_rec.get("order_id", ""))
-                if oid and credit_amt > 0:
-                    self._order_credit_total[oid] = (
-                        self._order_credit_total.get(oid, 0) + credit_amt
-                    )
-                op_id = ledger_rec.get("operation_id")
-                if isinstance(op_id, str) and op_id:
-                    self._index_committed_op(op_id, ledger_rec)
-        self.escalations: list[dict[str, object]] = []
+        initial_ledger: list[dict[str, object]] = []
+        if storage is not None:
+            initial_ledger = storage.load_ledger()
+        elif ledger_path is not None and ledger_path.exists():
+            initial_ledger = _sanitize_jsonl_tail(ledger_path)
+        for ledger_rec in initial_ledger:
+            self.credit_ledger.append(ledger_rec)
+            credit_amt = to_int(ledger_rec.get("credit_inr"), 0)
+            oid = str(ledger_rec.get("order_id", ""))
+            if oid and credit_amt > 0:
+                self._order_credit_total[oid] = self._order_credit_total.get(oid, 0) + credit_amt
+            op_id = ledger_rec.get("operation_id")
+            if isinstance(op_id, str) and op_id:
+                self._index_committed_op(op_id, ledger_rec)
+        self.escalations: list[dict[str, object]] = (
+            storage.list_escalations(limit=500) if storage is not None else []
+        )
         self.notifications: list[dict[str, object]] = []
 
     @classmethod
@@ -208,6 +215,7 @@ class OrderStore:
         processed_dir: Path,
         ledger_path: Path | None = None,
         allow_synthetic_orders: bool = False,
+        storage: LedgerRepository | None = None,
     ) -> "OrderStore":
         """Construct ``OrderStore`` from Parquet files in ``data/processed/``."""
         features = pd.read_parquet(processed_dir / "features.parquet")
@@ -225,6 +233,7 @@ class OrderStore:
             tickets_df=tickets_df,
             ledger_path=ledger_path,
             allow_synthetic_orders=allow_synthetic_orders,
+            storage=storage,
         )
 
     def verify_order_ownership(self, order_id: str, customer_id: str) -> tuple[bool, str]:
@@ -420,23 +429,31 @@ class OrderStore:
             "action_result": action_res.model_dump(),
         }
 
+    def _append_ledger_memory(self, entry: dict[str, object]) -> None:
+        self.credit_ledger.append(entry)
+        credit_amt = to_int(entry.get("credit_inr"), 0)
+        oid = str(entry.get("order_id", ""))
+        if oid and credit_amt > 0:
+            self._order_credit_total[oid] = self._order_credit_total.get(oid, 0) + credit_amt
+        op_id = entry.get("operation_id")
+        if isinstance(op_id, str) and op_id:
+            self._index_committed_op(op_id, entry)
+
     def record_ledger_entry(self, entry: dict[str, object]) -> None:
-        """Repair a truncated ledger tail if needed, append JSONL record, and update indices."""
+        """Persist a credit ledger record atomically (SQLite or JSONL) and update indices."""
         with self._ledger_lock:
+            if self.storage is not None:
+                inserted = self.storage.append_ledger_entry(entry)
+                if inserted:
+                    self._append_ledger_memory(entry)
+                return
             if self.ledger_path is not None:
                 self.ledger_path.parent.mkdir(parents=True, exist_ok=True)
                 if self.ledger_path.exists() and _tail_needs_sanitize(self.ledger_path):
                     _sanitize_jsonl_tail(self.ledger_path)
                 with self.ledger_path.open("a", encoding="utf-8") as fh:
                     fh.write(json.dumps(entry, default=str) + "\n")
-            self.credit_ledger.append(entry)
-            credit_amt = to_int(entry.get("credit_inr"), 0)
-            oid = str(entry.get("order_id", ""))
-            if oid and credit_amt > 0:
-                self._order_credit_total[oid] = self._order_credit_total.get(oid, 0) + credit_amt
-            op_id = entry.get("operation_id")
-            if isinstance(op_id, str) and op_id:
-                self._index_committed_op(op_id, entry)
+            self._append_ledger_memory(entry)
 
     def get_committed_credit(self, operation_id: str) -> ActionResult | None:
         """Return prior committed ``ActionResult`` if ``operation_id`` already recorded a credit."""
@@ -448,7 +465,117 @@ class OrderStore:
 
     def get_order_credit_total(self, order_id: str) -> int:
         """Return total INR credit already committed to ``order_id``."""
+        if self.storage is not None:
+            return self.storage.get_order_credit_total(order_id)
         return self._order_credit_total.get(order_id, 0)
+
+    def record_escalation(self, ticket: dict[str, object]) -> None:
+        """Persist a pending HITL escalation ticket and record it in memory."""
+        created = str(ticket.get("created_at") or ticket.get("ts") or datetime.now(UTC).isoformat())
+        normalized: dict[str, object] = {
+            **ticket,
+            "status": str(ticket.get("status", "PENDING")),
+            "created_at": created,
+            "ts": created,
+            "resolved_at": ticket.get("resolved_at"),
+            "resolution_action": ticket.get("resolution_action"),
+            "approved_credit_inr": to_int(ticket.get("approved_credit_inr"), 0),
+            "operator_id": ticket.get("operator_id"),
+            "operator_note": ticket.get("operator_note"),
+        }
+        with self._ledger_lock:
+            if self.storage is not None:
+                self.storage.create_escalation(normalized)
+            self.escalations.append(normalized)
+
+    def list_escalations(
+        self,
+        status: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, object]]:
+        """List escalation tickets newest-first, optionally filtered by status."""
+        if self.storage is not None:
+            return self.storage.list_escalations(status=status, limit=limit)
+        safe_limit = max(1, min(int(limit), 500))
+        with self._ledger_lock:
+            items = list(reversed(self.escalations))
+        if status:
+            target = status.upper()
+            items = [it for it in items if str(it.get("status", "PENDING")).upper() == target]
+        return items[:safe_limit]
+
+    def resolve_escalation(
+        self,
+        ticket_id: str,
+        resolution_action: str,
+        approved_credit_inr: int,
+        operator_id: str,
+        note: str = "",
+    ) -> dict[str, object]:
+        """Atomically resolve a ``PENDING`` escalation ticket and optionally commit operator credit."""
+        with self._ledger_lock:
+            if self.storage is not None:
+                updated, ledger_entry = self.storage.resolve_escalation(
+                    ticket_id=ticket_id,
+                    resolution_action=resolution_action,
+                    approved_credit_inr=approved_credit_inr,
+                    operator_id=operator_id,
+                    note=note,
+                )
+                if ledger_entry is not None:
+                    self._append_ledger_memory(ledger_entry)
+                for idx, existing in enumerate(self.escalations):
+                    if str(existing.get("escalation_ticket_id")) == ticket_id:
+                        self.escalations[idx] = updated
+                        break
+                else:
+                    self.escalations.append(updated)
+                return updated
+
+            target_idx: int | None = None
+            for idx, existing in enumerate(self.escalations):
+                if str(existing.get("escalation_ticket_id")) == ticket_id:
+                    target_idx = idx
+                    break
+            if target_idx is None:
+                raise KeyError(f"Escalation ticket not found: {ticket_id}")
+            current = self.escalations[target_idx]
+            if str(current.get("status", "PENDING")) != "PENDING":
+                raise ValueError(f"Escalation ticket {ticket_id} is already resolved")
+
+            now_iso = datetime.now(UTC).isoformat()
+            updated = {
+                **current,
+                "status": "RESOLVED",
+                "resolved_at": now_iso,
+                "resolution_action": resolution_action,
+                "approved_credit_inr": approved_credit_inr,
+                "operator_id": operator_id,
+                "operator_note": note,
+            }
+            if resolution_action == "APPROVE_CREDIT" and approved_credit_inr > 0:
+                ledger_id = f"LDG-{uuid.uuid4().hex[:10].upper()}"
+                entry: dict[str, object] = {
+                    "ledger_id": ledger_id,
+                    "operation_id": f"esc:{ticket_id}",
+                    "escalation_ticket_id": ticket_id,
+                    "order_id": str(current.get("order_id", "")),
+                    "action": "OPERATOR_CREDIT",
+                    "credit_inr": approved_credit_inr,
+                    "clauses": current.get("clauses", []),
+                    "operator_id": operator_id,
+                    "reasoning_summary": note or f"Approved by {operator_id} via HITL queue",
+                    "ts": now_iso,
+                }
+                if self.ledger_path is not None:
+                    self.ledger_path.parent.mkdir(parents=True, exist_ok=True)
+                    if self.ledger_path.exists() and _tail_needs_sanitize(self.ledger_path):
+                        _sanitize_jsonl_tail(self.ledger_path)
+                    with self.ledger_path.open("a", encoding="utf-8") as fh:
+                        fh.write(json.dumps(entry, default=str) + "\n")
+                self._append_ledger_memory(entry)
+            self.escalations[target_idx] = updated
+            return updated
 
 
 class NotifyCustomer:
@@ -569,7 +696,7 @@ class EscalateToHuman:
     async def execute(self, decision: ResolutionDecision, order_id: str) -> ActionResult:
         """Create human escalation ticket with zero autonomous credit."""
         ticket_id = f"ESC-{uuid.uuid4().hex[:10].upper()}"
-        self.store.escalations.append(
+        self.store.record_escalation(
             {
                 "escalation_ticket_id": ticket_id,
                 "order_id": order_id,

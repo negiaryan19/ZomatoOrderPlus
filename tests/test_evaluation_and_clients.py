@@ -695,17 +695,33 @@ def test_model_and_agent_evaluations_and_dashboard_actions(
     def _mock_get(url: str, **kwargs: object) -> httpx.Response:
         _ = kwargs
         hit_routes.append(("GET", url))
-        if not url.endswith("/v1/health"):
-            raise AssertionError(f"Unexpected GET URL: {url}")
-        return httpx.Response(
-            200,
-            json={
-                "status": "ok",
-                "model_version": "orderpulse-net-v1",
-                "llm_backend": "DeterministicOfflineLLMClient",
-            },
-            request=httpx.Request("GET", url),
-        )
+        if url.endswith("/v1/health"):
+            return httpx.Response(
+                200,
+                json={
+                    "status": "ok",
+                    "model_version": "orderpulse-net-v1",
+                    "llm_backend": "DeterministicOfflineLLMClient",
+                },
+                request=httpx.Request("GET", url),
+            )
+        if url.endswith("/v1/escalations"):
+            return httpx.Response(
+                200,
+                json={
+                    "tickets": [
+                        {
+                            "escalation_ticket_id": "ESC-123",
+                            "order_id": "ZMT-BLR-20260615-000001",
+                            "status": "PENDING",
+                            "reasoning": "High value",
+                        }
+                    ],
+                    "total": 1,
+                },
+                request=httpx.Request("GET", url),
+            )
+        raise AssertionError(f"Unexpected GET URL: {url}")
 
     def _mock_post(url: str, **kwargs: object) -> httpx.Response:
         hit_routes.append(("POST", url))
@@ -736,6 +752,17 @@ def test_model_and_agent_evaluations_and_dashboard_actions(
             return httpx.Response(
                 200,
                 json={"clauses": [{"clause_id": "CX-COLD-1.3", "score": 0.91}]},
+                request=req,
+            )
+        if url.endswith("/v1/escalations/ESC-123/resolve"):
+            return httpx.Response(
+                200,
+                json={
+                    "escalation_ticket_id": "ESC-123",
+                    "status": "RESOLVED",
+                    "resolution_action": "APPROVE_CREDIT",
+                    "approved_credit_inr": 100,
+                },
                 request=req,
             )
         raise AssertionError(f"Unexpected POST URL: {url}")
@@ -786,6 +813,7 @@ def test_model_and_agent_evaluations_and_dashboard_actions(
             ("Run Guarded Resolution Agent", "/v1/agent/resolve"),
             ("Stream Resolution (SSE)", "/v1/agent/resolve/stream"),
             ("Search Policy Clauses", "/v1/policy/search"),
+            ("Load Escalation Queue", "/v1/escalations"),
         ):
             matches = [b for b in at.button if b.label == label]
             assert len(matches) == 1, f"Missing expected button {label}"
@@ -800,8 +828,18 @@ def test_model_and_agent_evaluations_and_dashboard_actions(
                 assert len(at.success) >= 1
             elif label in {"Run Guarded Resolution Agent", "Stream Resolution (SSE)"}:
                 assert len(at.json) >= 1
-            elif label == "Search Policy Clauses":
+            elif label == "Search Policy Clauses" or label == "Load Escalation Queue":
                 assert len(at.dataframe) >= 1
+
+        # Submit Escalation Decision inside the HITL form
+        tid_input = next(ti for ti in at.text_input if ti.label == "Escalation Ticket ID")
+        tid_input.set_value("ESC-123")
+        num_input = next(ni for ni in at.number_input if ni.label == "Approved Credit (INR)")
+        num_input.set_value(100)
+        next(b for b in at.button if b.label == "Submit Escalation Decision").click()
+        at.run(timeout=20)
+        assert not at.exception
+        assert any(u.endswith("/v1/escalations/ESC-123/resolve") for _, u in hit_routes)
 
         # Changing sidebar URL to an untrusted remote server must block credential transmission
         pre_count = len(seen_auth_headers)

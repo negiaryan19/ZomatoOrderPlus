@@ -22,6 +22,9 @@ from orderpulse.api.schemas import (
     BatchRiskScoreRequest,
     BatchRiskScoreResponse,
     ErrorResponse,
+    EscalationListResponse,
+    EscalationResolveRequest,
+    EscalationTicketResponse,
     HealthResponse,
     PolicySearchRequest,
     PolicySearchResponse,
@@ -177,6 +180,56 @@ def _authorize_agent_caller(
         raise HTTPException(status_code=403, detail="Caller is not authorized for this order")
 
 
+def _authorize_operator(request: Request, ctx: AppContainer) -> None:
+    """Require strict operator token for HITL escalation queue access and resolution."""
+    auth_header = request.headers.get("Authorization", "")
+    api_key_header = request.headers.get("X-API-Key", "")
+    supplied_token = ""
+    if auth_header.lower().startswith("bearer "):
+        supplied_token = auth_header[7:].strip()
+    elif api_key_header:
+        supplied_token = api_key_header.strip()
+
+    expected_token = ctx.settings.api_auth_token.strip()
+    if not supplied_token:
+        raise HTTPException(status_code=401, detail="Missing operator authentication token")
+    if not expected_token or not hmac.compare_digest(supplied_token, expected_token):
+        raise HTTPException(
+            status_code=403,
+            detail="Operator authentication token required for escalation queue",
+        )
+
+
+def _to_escalation_response(ticket: dict[str, object]) -> EscalationTicketResponse:
+    clauses_raw = ticket.get("clauses", [])
+    clauses = [str(c) for c in clauses_raw] if isinstance(clauses_raw, list) else []
+    status_raw = str(ticket.get("status", "PENDING")).upper()
+    status_val: Literal["PENDING", "RESOLVED"] = (
+        "RESOLVED" if status_raw == "RESOLVED" else "PENDING"
+    )
+    created = str(ticket.get("created_at") or ticket.get("ts") or "")
+    return EscalationTicketResponse(
+        escalation_ticket_id=str(ticket.get("escalation_ticket_id", "")),
+        order_id=str(ticket.get("order_id", "")),
+        action=str(ticket.get("action", "ESCALATE")),
+        clauses=clauses,
+        reasoning=str(ticket.get("reasoning", "")),
+        status=status_val,
+        created_at=created,
+        resolved_at=(str(ticket["resolved_at"]) if ticket.get("resolved_at") is not None else None),
+        resolution_action=(
+            str(ticket["resolution_action"])
+            if ticket.get("resolution_action") is not None
+            else None
+        ),
+        approved_credit_inr=to_int(ticket.get("approved_credit_inr"), 0),
+        operator_id=(str(ticket["operator_id"]) if ticket.get("operator_id") is not None else None),
+        operator_note=(
+            str(ticket["operator_note"]) if ticket.get("operator_note") is not None else None
+        ),
+    )
+
+
 def create_app(container: AppContainer | None = None) -> FastAPI:
     """Construct the FastAPI app with lifespan loading, rate limiting, and routes.
 
@@ -201,6 +254,9 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
                 res = aclose()
                 if asyncio.iscoroutine(res):
                     await res
+            store_close = getattr(app_instance.state.container.store.storage, "close", None)
+            if callable(store_close):
+                store_close()
 
     application = FastAPI(
         title="OrderPulse API",
@@ -415,6 +471,51 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
                 yield f"data: {json.dumps(err_payload)}\n\n"
 
         return StreamingResponse(_event_stream(), media_type="text/event-stream")
+
+    @application.get(
+        "/v1/escalations",
+        response_model=EscalationListResponse,
+        dependencies=[Depends(_enforce_rate_limit)],
+    )
+    async def list_escalations(
+        request: Request,
+        ctx: Annotated[AppContainer, Depends(get_container)],
+        status: Literal["PENDING", "RESOLVED"] | None = None,
+        limit: int = 50,
+    ) -> EscalationListResponse:
+        """List human-in-the-loop escalation tickets (operator token required)."""
+        _authorize_operator(request, ctx)
+        safe_limit = max(1, min(limit, 200))
+        raw_tickets = ctx.store.list_escalations(status=status, limit=safe_limit)
+        tickets = [_to_escalation_response(t) for t in raw_tickets]
+        return EscalationListResponse(tickets=tickets, total=len(tickets))
+
+    @application.post(
+        "/v1/escalations/{ticket_id}/resolve",
+        response_model=EscalationTicketResponse,
+        dependencies=[Depends(_enforce_rate_limit)],
+    )
+    async def resolve_escalation(
+        ticket_id: str,
+        request: Request,
+        payload: EscalationResolveRequest,
+        ctx: Annotated[AppContainer, Depends(get_container)],
+    ) -> EscalationTicketResponse:
+        """Atomically approve or reject a pending escalation ticket (operator token required)."""
+        _authorize_operator(request, ctx)
+        try:
+            updated = ctx.store.resolve_escalation(
+                ticket_id=ticket_id,
+                resolution_action=payload.resolution_action,
+                approved_credit_inr=payload.approved_credit_inr,
+                operator_id=payload.operator_id,
+                note=payload.note,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Escalation ticket not found") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return _to_escalation_response(updated)
 
     return application
 
