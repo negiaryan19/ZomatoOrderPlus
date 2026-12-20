@@ -17,7 +17,7 @@ make serve                   # or make dashboard · CLI: orderpulse --help
 1. **Data & Feature Layer (`orderpulse/data`, `orderpulse/features`)**: Vectorised, leak-free Pandas pipeline over 6 relational tables (`orders`, `restaurants`, `prep_logs`, `rider_pings`, `support_tickets`, `policy_clauses`) using `closed='left'` rolling windows and `pd.merge_asof(..., allow_exact_matches=False)`.
 2. **Deep Learning Layer (`orderpulse/models`)**: Multi-input, multi-task `OrderPulseNet` (entity embeddings + 32 dense features + cached MiniLM kitchen-note embeddings) trained with Huber loss + weighted BCE, post-hoc `TemperatureScaler` calibration, **split conformal 90% prediction intervals**, and **8-step Integrated Gradients** feature explanations.
 3. **Policy RAG & Agent Layer (`orderpulse/rag`, `orderpulse/agent`)**: FAISS `IndexFlatIP` + `BM25Okapi` hybrid retriever with **Hinglish/domain stage-2 reranking**, LangGraph state machine, 4 Pydantic-validated tools, 6-layer guardrails, zero-key **local Ollama auto-discovery**, and deterministic offline fallback.
-4. **Serving, Dashboard & Ops (`orderpulse/api`, `dashboard/`, `orderpulse/evaluation`)**: Async FastAPI (`/v1/risk/score`, `/v1/risk/score/batch`, `/v1/policy/search`, `/v1/agent/resolve`, `/v1/agent/resolve/stream`, `/v1/health`, `/metrics`), Bearer token + `X-Customer-Id` ownership enforcement, Streamlit Ops Manager dashboard (`make dashboard`), unified `orderpulse` CLI, PSI drift checks, Docker, GitHub Actions CI, Locust + asyncio load testing.
+4. **Serving, Dashboard & Ops (`orderpulse/api`, `dashboard/`, `orderpulse/evaluation`)**: Async FastAPI (`/v1/risk/score`, `/v1/risk/score/batch`, `/v1/policy/search`, `/v1/agent/resolve`, `/v1/agent/resolve/stream`, `/v1/escalations`, `/v1/escalations/{id}/resolve`, `/v1/health`, `/metrics`), WAL-mode **SQLite ledger & Human-in-the-Loop escalation queue**, Bearer token + `X-Customer-Id` ownership enforcement, Streamlit Ops Manager dashboard (`make dashboard` with live SSE streaming & Escalation Queue tab), unified `orderpulse` CLI, PSI drift checks, Docker, GitHub Actions CI, Locust + asyncio load testing.
 
 ## Results Summary
 
@@ -34,7 +34,7 @@ make serve                   # or make dashboard · CLI: orderpulse --help
 | Prompt-Injection Block Rate (40 attacks) | `100%` | **100.0%** (`40/40`) |
 | North Star Net Refund Cost / 1k Orders | `>= 20%` lower | **-50.37%** (`₹66,400.0` vs `₹133,800.0` baseline) |
 | API Latency (`/v1/risk/score` batch=1, `/v1/agent/resolve` 50-user) | `< 40 ms` P95, `< 3.5 s` P95 | **1.72 ms** P95, **313.11 ms** P50 / **555.77 ms** P95 (`0` errors) |
-| Code Quality (`ruff`, `mypy --strict`, `pytest --cov`) | 0 errors, `>= 80%` | **0 errors**, **51/51 tests passed (`95.95%` coverage)** |
+| Code Quality (`ruff`, `mypy --strict`, `pytest --cov`) | 0 errors, `>= 80%` | **0 errors**, **55/55 tests passed (`95.74%` coverage)** |
 
 ## Presentation & Demo Materials
 

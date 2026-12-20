@@ -461,3 +461,105 @@ async def test_production_auth_principal_binding_and_metrics_cardinality(
             metrics_body = (await client.get("/metrics")).text
             assert random_probe not in metrics_body
             assert 'endpoint="unmatched"' in metrics_body
+
+
+@pytest.mark.asyncio
+async def test_escalation_queue_api_and_auth(sample_raw_csv: Path, tmp_path: Path) -> None:
+    """Verify strict operator auth, HITL escalation listing, atomic credit approval, and 409 conflict."""
+    container = _make_test_container(sample_raw_csv, tmp_path)
+    from orderpulse.agent.storage import SQLiteLedgerRepository
+
+    repo = SQLiteLedgerRepository(tmp_path / "escalations_api.db")
+    container.store.storage = repo
+    app = create_app(container=container)
+
+    container.store.record_escalation(
+        {
+            "escalation_ticket_id": "ESC-API-001",
+            "order_id": "ZMT-BLR-20240712-884213",
+            "action": "ESCALATE",
+            "clauses": ["ESC-1.1"],
+            "reasoning": "High-value order dispute",
+        }
+    )
+    op_headers = {"Authorization": f"Bearer {container.settings.api_auth_token}"}
+
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            assert (await client.get("/v1/escalations")).status_code == 401
+            assert (
+                await client.get(
+                    "/v1/escalations",
+                    headers={"Authorization": "Bearer wrong-token"},
+                )
+            ).status_code == 403
+
+            listed = await client.get(
+                "/v1/escalations",
+                headers=op_headers,
+                params={"status": "PENDING"},
+            )
+            assert listed.status_code == 200
+            data = listed.json()
+            assert data["total"] == 1
+            assert data["tickets"][0]["escalation_ticket_id"] == "ESC-API-001"
+
+            bad_val = await client.post(
+                "/v1/escalations/ESC-API-001/resolve",
+                headers=op_headers,
+                json={
+                    "resolution_action": "APPROVE_CREDIT",
+                    "approved_credit_inr": 0,
+                    "operator_id": "ops-lead",
+                },
+            )
+            assert bad_val.status_code == 422
+
+            bad_rej = await client.post(
+                "/v1/escalations/ESC-API-001/resolve",
+                headers=op_headers,
+                json={
+                    "resolution_action": "REJECT",
+                    "approved_credit_inr": 50,
+                    "operator_id": "ops-lead",
+                },
+            )
+            assert bad_rej.status_code == 422
+
+            missing = await client.post(
+                "/v1/escalations/ESC-NOPE/resolve",
+                headers=op_headers,
+                json={
+                    "resolution_action": "REJECT",
+                    "approved_credit_inr": 0,
+                    "operator_id": "ops-lead",
+                },
+            )
+            assert missing.status_code == 404
+
+            approved = await client.post(
+                "/v1/escalations/ESC-API-001/resolve",
+                headers=op_headers,
+                json={
+                    "resolution_action": "APPROVE_CREDIT",
+                    "approved_credit_inr": 150,
+                    "operator_id": "ops-lead",
+                    "note": "Approved after invoice check",
+                },
+            )
+            assert approved.status_code == 200
+            assert approved.json()["status"] == "RESOLVED"
+            assert approved.json()["approved_credit_inr"] == 150
+            assert container.store.get_order_credit_total("ZMT-BLR-20240712-884213") == 150
+
+            dup_resolve = await client.post(
+                "/v1/escalations/ESC-API-001/resolve",
+                headers=op_headers,
+                json={
+                    "resolution_action": "REJECT",
+                    "approved_credit_inr": 0,
+                    "operator_id": "ops-lead",
+                },
+            )
+            assert dup_resolve.status_code == 409

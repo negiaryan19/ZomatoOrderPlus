@@ -126,4 +126,4 @@ Switch to browser showing `dashboard/app.py`:
 curl -s http://127.0.0.1:${API_PORT}/metrics | grep "^orderpulse_" | head -n 12
 ```
 
-- **Closing line:** *"Everything runs end-to-end cleanly offline or with local Ollama/OpenAI via a single `.env` switch, backed by strict typing (`mypy --strict` across 46 source files), 51 automated unit/integration/AppTest checks (95.95% coverage), GitHub Actions CI, and non-root Docker packaging."*
+- **Closing line:** *"Everything runs end-to-end cleanly offline or with local Ollama/OpenAI via a single `.env` switch, backed by strict typing (`mypy --strict` across 47 source files), 55 automated unit/integration/AppTest checks (95.74% coverage), WAL-mode SQLite persistence + HITL escalation queue, GitHub Actions CI, and non-root Docker packaging."*
