@@ -563,3 +563,54 @@ async def test_escalation_queue_api_and_auth(sample_raw_csv: Path, tmp_path: Pat
                 },
             )
             assert dup_resolve.status_code == 409
+
+            # Operator credit >500 INR (up to 5000) succeeds without hitting autonomous ActionResult cap
+            container.store.record_escalation(
+                {
+                    "escalation_ticket_id": "ESC-API-BIG",
+                    "order_id": "ZMT-BLR-20240712-884213",
+                    "action": "ESCALATE",
+                    "clauses": ["ESC-1.1"],
+                    "reasoning": "Large catering order",
+                }
+            )
+            big_ok = await client.post(
+                "/v1/escalations/ESC-API-BIG/resolve",
+                headers=op_headers,
+                json={
+                    "resolution_action": "APPROVE_CREDIT",
+                    "approved_credit_inr": 1200,
+                    "operator_id": "ops-director",
+                    "note": "Approved refund",
+                },
+            )
+            assert big_ok.status_code == 200
+            assert big_ok.json()["approved_credit_inr"] == 1200
+            assert container.store.get_order_credit_total("ZMT-BLR-20240712-884213") == 1350
+
+    # Production customer-token-only deployment must reject default dev operator token (CWE-1392)
+    prod_container = _make_test_container(sample_raw_csv, tmp_path / "prod_esc")
+    prod_container.settings = prod_container.settings.model_copy(
+        update={
+            "app_env": "production",
+            "api_customer_tokens": {"cust-only-tok": "CUS-77120934"},
+        }
+    )
+    prod_app = create_app(container=prod_container)
+    async with prod_app.router.lifespan_context(prod_app):
+        transport = httpx.ASGITransport(app=prod_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            dev_hdr = {"Authorization": "Bearer orderpulse-local-dev-token"}
+            assert (await client.get("/v1/escalations", headers=dev_hdr)).status_code == 403
+            assert (
+                await client.post(
+                    "/v1/agent/resolve",
+                    headers={**dev_hdr, "X-Customer-Id": "CUS-77120934"},
+                    json={
+                        "order_id": "ZMT-BLR-20240712-884213",
+                        "customer_id": "CUS-77120934",
+                        "channel": "chat",
+                        "message": "order late",
+                    },
+                )
+            ).status_code == 401

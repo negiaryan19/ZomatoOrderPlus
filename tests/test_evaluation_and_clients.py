@@ -688,12 +688,12 @@ def test_model_and_agent_evaluations_and_dashboard_actions(
     monkeypatch.setenv("ARTIFACTS_DIR", str(artifacts_dir))
     monkeypatch.setenv("REPORTS_DIR", str(reports_dir))
     monkeypatch.setenv("API_AUTH_TOKEN", "test-dash-token")
+    monkeypatch.setenv("LEDGER_BACKEND", "jsonl")
 
     hit_routes: list[tuple[str, str]] = []
     seen_auth_headers: list[tuple[str, str | None]] = []
 
     def _mock_get(url: str, **kwargs: object) -> httpx.Response:
-        _ = kwargs
         hit_routes.append(("GET", url))
         if url.endswith("/v1/health"):
             return httpx.Response(
@@ -706,6 +706,9 @@ def test_model_and_agent_evaluations_and_dashboard_actions(
                 request=httpx.Request("GET", url),
             )
         if url.endswith("/v1/escalations"):
+            hdrs = kwargs.get("headers")
+            assert isinstance(hdrs, dict)
+            assert hdrs.get("Authorization") == "Bearer test-dash-token"
             return httpx.Response(
                 200,
                 json={
@@ -755,6 +758,12 @@ def test_model_and_agent_evaluations_and_dashboard_actions(
                 request=req,
             )
         if url.endswith("/v1/escalations/ESC-123/resolve"):
+            assert auth_val == "Bearer test-dash-token"
+            body = kwargs.get("json")
+            assert isinstance(body, dict)
+            assert body.get("resolution_action") == "APPROVE_CREDIT"
+            assert body.get("approved_credit_inr") == 100
+            assert body.get("operator_id") == "ops-manager-1"
             return httpx.Response(
                 200,
                 json={

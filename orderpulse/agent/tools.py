@@ -192,18 +192,17 @@ class OrderStore:
         self._order_credit_total: dict[str, int] = {}
         initial_ledger: list[dict[str, object]] = []
         if storage is not None:
+            if ledger_path is not None and ledger_path.exists():
+                legacy_entries = _sanitize_jsonl_tail(ledger_path)
+                storage.import_legacy_entries_once(
+                    f"jsonl_imported:{ledger_path.resolve()}",
+                    legacy_entries,
+                )
             initial_ledger = storage.load_ledger()
         elif ledger_path is not None and ledger_path.exists():
             initial_ledger = _sanitize_jsonl_tail(ledger_path)
         for ledger_rec in initial_ledger:
-            self.credit_ledger.append(ledger_rec)
-            credit_amt = to_int(ledger_rec.get("credit_inr"), 0)
-            oid = str(ledger_rec.get("order_id", ""))
-            if oid and credit_amt > 0:
-                self._order_credit_total[oid] = self._order_credit_total.get(oid, 0) + credit_amt
-            op_id = ledger_rec.get("operation_id")
-            if isinstance(op_id, str) and op_id:
-                self._index_committed_op(op_id, ledger_rec)
+            self._append_ledger_memory(ledger_rec)
         self.escalations: list[dict[str, object]] = (
             storage.list_escalations(limit=500) if storage is not None else []
         )
@@ -436,17 +435,20 @@ class OrderStore:
         if oid and credit_amt > 0:
             self._order_credit_total[oid] = self._order_credit_total.get(oid, 0) + credit_amt
         op_id = entry.get("operation_id")
-        if isinstance(op_id, str) and op_id:
+        is_operator_credit = str(entry.get("action", "")) == "OPERATOR_CREDIT" or (
+            isinstance(op_id, str) and op_id.startswith("esc:")
+        )
+        if isinstance(op_id, str) and op_id and not is_operator_credit:
             self._index_committed_op(op_id, entry)
 
-    def record_ledger_entry(self, entry: dict[str, object]) -> None:
-        """Persist a credit ledger record atomically (SQLite or JSONL) and update indices."""
+    def record_ledger_entry(self, entry: dict[str, object]) -> bool:
+        """Persist a credit ledger record atomically; return ``False`` on duplicate ``operation_id``."""
         with self._ledger_lock:
             if self.storage is not None:
                 inserted = self.storage.append_ledger_entry(entry)
                 if inserted:
                     self._append_ledger_memory(entry)
-                return
+                return inserted
             if self.ledger_path is not None:
                 self.ledger_path.parent.mkdir(parents=True, exist_ok=True)
                 if self.ledger_path.exists() and _tail_needs_sanitize(self.ledger_path):
@@ -454,13 +456,26 @@ class OrderStore:
                 with self.ledger_path.open("a", encoding="utf-8") as fh:
                     fh.write(json.dumps(entry, default=str) + "\n")
             self._append_ledger_memory(entry)
+            return True
+
+    def _hydrate_committed_op(self, operation_id: str) -> None:
+        if self.storage is None or operation_id in self._credit_ops:
+            return
+        entry = self.storage.get_committed_entry(operation_id)
+        if entry is None:
+            return
+        if str(entry.get("action", "")) == "OPERATOR_CREDIT" or operation_id.startswith("esc:"):
+            return
+        self._index_committed_op(operation_id, entry)
 
     def get_committed_credit(self, operation_id: str) -> ActionResult | None:
         """Return prior committed ``ActionResult`` if ``operation_id`` already recorded a credit."""
+        self._hydrate_committed_op(operation_id)
         return self._credit_ops.get(operation_id)
 
     def get_committed_operation(self, operation_id: str) -> dict[str, object] | None:
         """Return stored decision + ``ActionResult`` payload for idempotent retry replay."""
+        self._hydrate_committed_op(operation_id)
         return self._committed_ops.get(operation_id)
 
     def get_order_credit_total(self, order_id: str) -> int:
@@ -657,7 +672,12 @@ class IssueCredit:
         }
         if operation_id is not None:
             entry["operation_id"] = operation_id
-        self.store.record_ledger_entry(entry)
+        inserted = self.store.record_ledger_entry(entry)
+        if not inserted and operation_id is not None:
+            committed = self.store.get_committed_credit(operation_id)
+            if committed is not None:
+                return committed
+            return ActionResult(status="SKIPPED", final_credit_inr=0)
         return ActionResult(
             status="EXECUTED",
             final_credit_inr=decision.credit_inr,

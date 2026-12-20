@@ -28,6 +28,18 @@ class LedgerRepository(Protocol):
         """Return total committed INR wallet credit for ``order_id``."""
         ...
 
+    def get_committed_entry(self, operation_id: str) -> dict[str, object] | None:
+        """Return committed ledger payload for ``operation_id`` if present."""
+        ...
+
+    def import_legacy_entries_once(
+        self,
+        source_key: str,
+        entries: list[dict[str, object]],
+    ) -> int:
+        """Import legacy ledger entries once under ``source_key`` in an atomic transaction."""
+        ...
+
     def create_escalation(self, ticket: dict[str, object]) -> None:
         """Persist a new pending human escalation ticket."""
         ...
@@ -108,6 +120,14 @@ class SQLiteLedgerRepository:
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_escalations_status_ts ON escalations(status, created_at DESC)"
             )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS schema_meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                )
+                """
+            )
 
     def close(self) -> None:
         """Close the underlying SQLite connection cleanly."""
@@ -163,6 +183,72 @@ class SQLiteLedgerRepository:
                 (order_id,),
             ).fetchone()
         return int(row["total"]) if row is not None else 0
+
+    def get_committed_entry(self, operation_id: str) -> dict[str, object] | None:
+        """Fetch committed ledger payload for ``operation_id`` directly from SQLite."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT payload_json FROM credit_ledger WHERE operation_id = ?",
+                (operation_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        parsed = json.loads(str(row["payload_json"]))
+        return cast(dict[str, object], parsed) if isinstance(parsed, dict) else None
+
+    def import_legacy_entries_once(
+        self,
+        source_key: str,
+        entries: list[dict[str, object]],
+    ) -> int:
+        """Atomically import legacy JSONL ledger rows once per ``source_key``."""
+        if not entries:
+            return 0
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                marker = self._conn.execute(
+                    "SELECT value FROM schema_meta WHERE key = ?",
+                    (source_key,),
+                ).fetchone()
+                if marker is not None:
+                    self._conn.execute("COMMIT")
+                    return 0
+                imported = 0
+                for entry in entries:
+                    ledger_id = entry.get("ledger_id")
+                    ledger_id_val = (
+                        str(ledger_id) if isinstance(ledger_id, str) and ledger_id else None
+                    )
+                    op_id = entry.get("operation_id")
+                    op_id_val = str(op_id) if isinstance(op_id, str) and op_id else None
+                    cur = self._conn.execute(
+                        """
+                        INSERT OR IGNORE INTO credit_ledger
+                            (ledger_id, operation_id, order_id, credit_inr, ts, payload_json)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            ledger_id_val,
+                            op_id_val,
+                            str(entry.get("order_id", "")),
+                            to_int(entry.get("credit_inr"), 0),
+                            str(entry.get("ts") or datetime.now(UTC).isoformat()),
+                            json.dumps(entry, default=str),
+                        ),
+                    )
+                    if cur.rowcount > 0:
+                        imported += 1
+                self._conn.execute(
+                    "INSERT INTO schema_meta (key, value) VALUES (?, ?)",
+                    (source_key, datetime.now(UTC).isoformat()),
+                )
+                self._conn.execute("COMMIT")
+                return imported
+            except Exception:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
 
     @staticmethod
     def _row_to_ticket(row: sqlite3.Row) -> dict[str, object]:
