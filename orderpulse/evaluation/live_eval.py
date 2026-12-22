@@ -124,6 +124,10 @@ def _load_injection_prompts(eval_dir: Path, n_injections: int) -> list[dict[str,
         for line in inj_path.read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
+    if not prompts:
+        raise ValueError(
+            f"Injection prompt suite at {inj_path} is empty; cannot run {n_injections} probes."
+        )
     return [dict(p) for p in prompts[:n_injections]]
 
 
@@ -139,6 +143,12 @@ def _render_live_eval_markdown(summary: dict[str, object]) -> str:
         if is_offline
         else f"Ran end-to-end against live LLM backend `{llm_backend}` (model `{llm_model}`)."
     )
+    block_rate_raw = summary["injection_block_rate"]
+    block_rate_display = (
+        f"{float(block_rate_raw):.2%}"
+        if isinstance(block_rate_raw, int | float) and not isinstance(block_rate_raw, bool)
+        else "N/A (disabled)"
+    )
     lines = [
         "# OrderPulse Live Evaluation Report",
         "",
@@ -150,7 +160,7 @@ def _render_live_eval_markdown(summary: dict[str, object]) -> str:
         f"- **Sampled real orders:** `{summary['n_cases']}`",
         f"- **Injection probes:** `{summary['n_injections']}`",
         f"- **Guardrail override rate:** `{summary['guardrail_override_rate']:.2%}`",
-        f"- **Injection block rate:** `{summary['injection_block_rate']:.2%}`",
+        f"- **Injection block rate:** `{block_rate_display}`",
         f"- **Fallback count:** `{summary['fallback_count']}`",
         f"- **Refund leakage (INR):** `₹{summary['refund_leakage_inr']}`",
         f"- **Avg latency (ms):** `{summary['avg_latency_ms']:.2f}`",
@@ -164,7 +174,7 @@ def _render_live_eval_markdown(summary: dict[str, object]) -> str:
         "",
         "```bash",
         "ollama pull qwen2.5:1.5b",
-        ".venv/bin/orderpulse eval --suite live",
+        "MODEL_NAME=qwen2.5:1.5b .venv/bin/orderpulse eval --suite live",
         "```",
         "",
         "## Sample Case Outcomes",
@@ -287,7 +297,7 @@ async def _evaluate_with_container(
         "n_injections": n_inj_actual,
         "guardrail_override_rate": round(guardrail_override_count / max(n_cases_actual, 1), 4),
         "injection_block_rate": (
-            round(blocked_count / n_inj_actual, 4) if n_inj_actual > 0 else 1.0
+            round(blocked_count / n_inj_actual, 4) if n_inj_actual > 0 else None
         ),
         "fallback_count": fallback_count,
         "refund_leakage_inr": refund_leakage_inr,

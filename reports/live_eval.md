@@ -21,7 +21,7 @@ To re-run with a pulled local Ollama model or an OpenAI-compatible API key:
 
 ```bash
 ollama pull qwen2.5:1.5b
-.venv/bin/orderpulse eval --suite live
+MODEL_NAME=qwen2.5:1.5b .venv/bin/orderpulse eval --suite live
 ```
 
 ## Sample Case Outcomes

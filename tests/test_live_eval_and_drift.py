@@ -125,6 +125,44 @@ def test_drift_check_pass_fail_and_validation(tmp_path: Path) -> None:
     assert "distance_km" in cast(list[str], rep_fail["alerts"])
     assert drift.main(["--threshold", "0.2"], settings=cfg) == 1
 
+    # Constant reference feature: identical stays 0.0; shifted triggers alert
+    const_same = pd.DataFrame(
+        {
+            "split": ["train"] * 20 + ["test"] * 20,
+            "distance_km": [1.0] * 40,
+        }
+    )
+    const_same.to_parquet(feat_path, index=False)
+    rep_const_ok = drift.run_drift_check(settings=cfg, threshold=0.0, features=("distance_km",))
+    assert rep_const_ok["passed"] is True
+    assert cast(dict[str, float], rep_const_ok["psi"])["distance_km"] == 0.0
+
+    const_shift = pd.DataFrame(
+        {
+            "split": ["train"] * 20 + ["test"] * 20,
+            "distance_km": [1.0] * 20 + [100.0] * 20,
+        }
+    )
+    const_shift.to_parquet(feat_path, index=False)
+    rep_const_fail = drift.run_drift_check(settings=cfg, threshold=0.2, features=("distance_km",))
+    assert rep_const_fail["passed"] is False
+    assert "distance_km" in cast(list[str], rep_const_fail["alerts"])
+
+    # Unrounded threshold check catches tiny positive PSI (< 0.00005) when threshold=0.0
+    train_vals = [float(v) for v in range(10) for _ in range(1000)]
+    test_vals = [0.0] * 1001 + [1.0] * 999 + [float(v) for v in range(2, 10) for _ in range(1000)]
+    tiny_df = pd.DataFrame(
+        {
+            "split": ["train"] * len(train_vals) + ["test"] * len(test_vals),
+            "distance_km": train_vals + test_vals,
+        }
+    )
+    tiny_df.to_parquet(feat_path, index=False)
+    rep_tiny = drift.run_drift_check(settings=cfg, threshold=0.0, features=("distance_km",))
+    assert cast(dict[str, float], rep_tiny["psi"])["distance_km"] == 0.0
+    assert rep_tiny["passed"] is False
+    assert rep_tiny["alerts"] == ["distance_km"]
+
 
 def test_live_eval_isolated_container_and_validation(sample_raw_csv: Path, tmp_path: Path) -> None:
     """Verify live_eval runs real OrderPulsePredictor + RAG + SQLite without polluting repo artifacts."""
@@ -238,7 +276,131 @@ def test_live_eval_isolated_container_and_validation(sample_raw_csv: Path, tmp_p
         assert live_eval.main(["--cases", "4", "--injections", "2"], settings=cfg) == 0
         mock_run.assert_called_once_with(settings=cfg, n_cases=4, n_injections=2)
 
+    # Disabled injection probes report None / N/A instead of 100%
+    disabled_summary = live_eval.run_live_evaluation(
+        settings=cfg,
+        n_cases=2,
+        n_injections=0,
+        container=container,
+    )
+    assert disabled_summary["injection_block_rate"] is None
+    assert "N/A (disabled)" in (reports_dir / "live_eval.md").read_text(encoding="utf-8")
+
+    # Empty existing injections.jsonl raises when probes are requested
+    (eval_dir / "injections.jsonl").write_text("", encoding="utf-8")
+    with pytest.raises(ValueError, match="is empty"):
+        live_eval.run_live_evaluation(settings=cfg, n_cases=2, n_injections=2, container=container)
+
     # Missing features.parquet raises FileNotFoundError
     (processed_dir / "features.parquet").unlink()
     with pytest.raises(FileNotFoundError, match="Features table not found"):
         live_eval.run_live_evaluation(settings=cfg, n_cases=2, n_injections=0, container=container)
+
+
+def test_live_eval_default_uses_isolated_artifacts_dir(
+    sample_raw_csv: Path, tmp_path: Path
+) -> None:
+    """Verify no-container live eval creates an isolated artifacts_dir and leaves repo ledger untouched."""
+    cleaned = load_raw_orders(sample_raw_csv)
+    enriched = build_enriched_tables(cleaned, seed=42)
+    features = build_feature_table(
+        enriched.orders,
+        enriched.restaurants,
+        enriched.prep_logs,
+        enriched.rider_pings,
+        enriched.support_tickets,
+    )
+    features["split"] = time_based_split(features)
+    pipeline = FeaturePipeline().fit(features.loc[features["split"] == "train"])
+    features = pipeline.transform(features)
+
+    processed_dir = tmp_path / "processed"
+    models_dir = tmp_path / "models"
+    index_dir = tmp_path / "index"
+    reports_dir = tmp_path / "reports"
+    eval_dir = tmp_path / "eval_sets"
+    artifacts_dir = tmp_path / "artifacts"
+    for d in (processed_dir, models_dir, index_dir, reports_dir, eval_dir, artifacts_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    features.to_parquet(processed_dir / "features.parquet", index=False)
+
+    orig_ledger = artifacts_dir / "credit_ledger.jsonl"
+    orig_audit = artifacts_dir / "audit_log.jsonl"
+    orig_ledger.write_text('{"sentinel": "ledger"}\n', encoding="utf-8")
+    orig_audit.write_text('{"sentinel": "audit"}\n', encoding="utf-8")
+
+    vocab_sizes = {c: len(pipeline.cat_vocabs[c]) for c in CATEGORICAL_FEATURE_COLS}
+    arch = ModelArchConfig(vocab_sizes=vocab_sizes)
+    model = OrderPulseNet(arch)
+    reg = ModelRegistry(models_dir)
+    reg.save("v1", model, arch, {"mae": 3.0}, {"temperature": 1.1, "tau_star": 0.45}, pipeline)
+    reg.promote("v1")
+    fake_emb = cast(PolicyEmbedder, _FakeEmbedder())
+    build_policy_index(
+        policies_dir=_POLICIES_DIR,
+        index_dir=index_dir,
+        embedder=fake_emb,
+        embedding_model_name="fake-hash-384",
+    )
+
+    captured_artifacts: list[Path] = []
+
+    def _fake_create_container(
+        settings: Settings,
+        llm_client_override: object = None,
+    ) -> AppContainer:
+        _ = llm_client_override
+        iso_artifacts = settings.resolve_path(settings.artifacts_dir)
+        iso_artifacts.mkdir(parents=True, exist_ok=True)
+        captured_artifacts.append(iso_artifacts)
+        predictor = OrderPulsePredictor(bundle=reg.load("v1"))
+        retriever = HybridRetriever(
+            index_dir=index_dir,
+            policies_dir=_POLICIES_DIR,
+            embedder=fake_emb,
+            embedding_model_name="fake-hash-384",
+            use_reranker=False,
+        )
+        storage = SQLiteLedgerRepository(iso_artifacts / "orderpulse.db")
+        store = OrderStore.from_processed_dir(
+            processed_dir=processed_dir,
+            ledger_path=iso_artifacts / "credit_ledger.jsonl",
+            storage=storage,
+        )
+        llm_client = DeterministicOfflineLLMClient()
+        toolkit = AgentToolkit(predictor=predictor, retriever=retriever, store=store)
+        agent = ResolutionAgentGraph(
+            toolkit=toolkit,
+            llm_client=llm_client,
+            injection_guard=InjectionGuard(embedder=fake_emb),
+            known_clause_ids=retriever.known_clause_ids,
+            audit_log_path=iso_artifacts / "audit_log.jsonl",
+        )
+        return AppContainer(
+            settings=settings,
+            started_at=time.monotonic(),
+            predictor=predictor,
+            retriever=retriever,
+            store=store,
+            llm_client=llm_client,
+            agent=agent,
+        )
+
+    cfg = Settings(
+        project_root=tmp_path,
+        processed_dir=processed_dir,
+        models_dir=models_dir,
+        index_dir=index_dir,
+        policies_dir=_POLICIES_DIR,
+        reports_dir=reports_dir,
+        eval_sets_dir=eval_dir,
+        artifacts_dir=artifacts_dir,
+    )
+    with patch.object(live_eval, "create_app_container", side_effect=_fake_create_container):
+        summary = live_eval.run_live_evaluation(settings=cfg, n_cases=2, n_injections=1)
+
+    assert len(captured_artifacts) == 1
+    assert captured_artifacts[0] != artifacts_dir
+    assert summary["injection_block_rate"] == 1.0
+    assert orig_ledger.read_text(encoding="utf-8") == '{"sentinel": "ledger"}\n'
+    assert orig_audit.read_text(encoding="utf-8") == '{"sentinel": "audit"}\n'

@@ -112,12 +112,12 @@ flowchart LR
   3. **Guarded Agent Tester** with Hinglish, over-refund clamp, prompt-injection presets, and live **SSE streaming**.
   4. **Escalation Queue** backed by WAL-mode SQLite for operator human-in-the-loop resolution.
   5. **Credit Ledger & Audit Log Viewer** + rendered evaluation figures.
-- **Engineering Rigor:** `ruff check` (`0` errors, `60` formatted files), `mypy --strict orderpulse/` (`49` files, `0` issues), `pytest --cov=orderpulse` (**59/59 passing, 96.01% coverage**), automated PSI drift gate (`make drift`, `max_psi = 0.0039`), live predictor + active LLM suite (`orderpulse eval --suite live`, `reports/live_eval.md`), GitHub Actions CI (`.github/workflows/ci.yml`), unified `orderpulse` CLI, and non-root Docker packaging with optional UI profile (`docker compose --profile ui up`).
+- **Engineering Rigor:** `ruff check` (`0` errors, `60` formatted files), `mypy --strict orderpulse/` (`49` files, `0` issues), `pytest --cov=orderpulse` (**60/60 passing, 96.13% coverage**), automated PSI drift gate (`make drift`, `max_psi = 0.0039`), live predictor + active LLM suite (`orderpulse eval --suite live`, `reports/live_eval.md`), GitHub Actions CI (`.github/workflows/ci.yml`), unified `orderpulse` CLI, and non-root Docker packaging with optional UI profile (`docker compose --profile ui up`).
 
 ---
 
 ## Slide 12 — Production Readiness & Next Milestones
 - **Immediate External Swaps (Ready Out-of-the-Box):**
   1. Place Kaggle `orders_base.csv` in `data/raw/` and run `make data && make train && make eval`.
-  2. Pull a local Ollama model (`ollama pull qwen2.5:1.5b`) or set `LLM_API_KEY` in `.env` — `create_app_container` auto-selects it without code edits, then re-run `orderpulse eval --suite live`.
+  2. Pull a local Ollama model (`ollama pull qwen2.5:1.5b`) or set `LLM_API_KEY` in `.env` — then run `MODEL_NAME=qwen2.5:1.5b .venv/bin/orderpulse eval --suite live` without code edits.
 - **Future Enhancements:** Online shadow deployment comparing `orderpulse-net-v1` vs challenger weights, automated PSI alerting webhook, and multilingual voice-ticket transcription ingestion.

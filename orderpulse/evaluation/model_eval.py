@@ -57,15 +57,34 @@ def compute_psi(
     """
     exp = np.asarray(expected, dtype=np.float64)
     act = np.asarray(actual, dtype=np.float64)
+    if exp.size == 0 or act.size == 0:
+        return 0.0
     quantiles = np.linspace(0.0, 100.0, bins + 1)
     edges = np.unique(np.percentile(exp, quantiles))
     if len(edges) < 3:
-        return 0.0
-    edges[0] = -np.inf
-    edges[-1] = np.inf
-
-    exp_counts, _ = np.histogram(exp, bins=edges)
-    act_counts, _ = np.histogram(act, bins=edges)
+        unique_vals = np.unique(exp)
+        if len(unique_vals) == 1:
+            ref_val = unique_vals[0]
+            if np.all(act == ref_val):
+                return 0.0
+            exp_counts = np.array([len(exp), 0], dtype=np.float64)
+            act_counts = np.array(
+                [np.sum(act == ref_val), np.sum(act != ref_val)], dtype=np.float64
+            )
+        else:
+            mid = float((unique_vals[0] + unique_vals[-1]) / 2.0)
+            binary_edges = np.array([-np.inf, mid, np.inf], dtype=np.float64)
+            raw_exp, _ = np.histogram(exp, bins=binary_edges)
+            raw_act, _ = np.histogram(act, bins=binary_edges)
+            exp_counts = raw_exp.astype(np.float64)
+            act_counts = raw_act.astype(np.float64)
+    else:
+        edges[0] = -np.inf
+        edges[-1] = np.inf
+        raw_exp, _ = np.histogram(exp, bins=edges)
+        raw_act, _ = np.histogram(act, bins=edges)
+        exp_counts = raw_exp.astype(np.float64)
+        act_counts = raw_act.astype(np.float64)
 
     exp_pct = np.clip(exp_counts / max(len(exp), 1), 1e-4, 1.0)
     act_pct = np.clip(act_counts / max(len(act), 1), 1e-4, 1.0)

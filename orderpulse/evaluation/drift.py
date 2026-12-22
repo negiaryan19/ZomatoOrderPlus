@@ -66,6 +66,7 @@ def run_drift_check(
         )
 
     psi_values: dict[str, float] = {}
+    raw_scores: list[float] = []
     alerts: list[str] = []
     skipped_features: list[str] = []
 
@@ -80,15 +81,16 @@ def run_drift_check(
         if exp.size == 0 or act.size == 0:
             skipped_features.append(col)
             continue
-        score = round(compute_psi(exp, act), 4)
-        psi_values[col] = score
-        if score > threshold:
+        raw_score = compute_psi(exp, act)
+        raw_scores.append(raw_score)
+        psi_values[col] = round(raw_score, 4)
+        if raw_score > threshold:
             alerts.append(col)
 
     if not psi_values:
         raise ValueError(f"No valid numeric drift feature columns found among {list(features)}.")
 
-    max_psi = round(max(psi_values.values()), 4)
+    max_psi = round(max(raw_scores), 4)
     passed = len(alerts) == 0
     report: dict[str, object] = {
         "threshold": float(threshold),

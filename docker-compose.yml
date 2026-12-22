@@ -3,6 +3,8 @@ services:
     build: .
     ports:
       - "8000:8000"
+      # Expose dashboard port on the shared network namespace for `--profile ui`
+      - "8501:8501"
     env_file:
       - .env.example
     environment:
@@ -25,6 +27,9 @@ services:
   orderpulse-dashboard:
     profiles: ["ui"]
     build: .
+    # Share orderpulse-api's loopback namespace so http://127.0.0.1:8000 reaches
+    # the API while keeping credential signing restricted to loopback HTTP / HTTPS.
+    network_mode: "service:orderpulse-api"
     command:
       [
         "streamlit",
@@ -35,8 +40,6 @@ services:
         "--server.port",
         "8501",
       ]
-    ports:
-      - "8501:8501"
     env_file:
       - .env.example
     environment:
@@ -44,8 +47,7 @@ services:
       HOME: /home/orderpulse
       HF_HOME: /home/orderpulse/.cache/huggingface
       HF_HUB_DISABLE_TELEMETRY: "1"
-      # Leave TRUSTED_API_BASE at its loopback default unless fronted by HTTPS;
-      # dashboard token signing rejects plain non-loopback HTTP URLs.
+      TRUSTED_API_BASE: http://127.0.0.1:8000
     volumes:
       - ./data:/app/data
       - ./artifacts:/app/artifacts
