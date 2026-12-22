@@ -17,12 +17,14 @@
 
 No external API key or pulled Ollama model was detected, so the container used `DeterministicOfflineLLMClient`. The predictor (`OrderPulsePredictor`), hybrid RAG index, SQLite ledger, `InjectionGuard`, and LangGraph guardrails all ran live.
 
-To re-run with a pulled local Ollama model or an OpenAI-compatible API key:
+To re-run with a pulled local Ollama model:
 
 ```bash
 ollama pull qwen2.5:1.5b
 MODEL_NAME=qwen2.5:1.5b .venv/bin/orderpulse eval --suite live
 ```
+
+Or with an external OpenAI-compatible provider, set `LLM_API_KEY` and a valid external `MODEL_NAME` in `.env`, then run `.venv/bin/orderpulse eval --suite live` without overriding `MODEL_NAME`.
 
 ## Sample Case Outcomes
 

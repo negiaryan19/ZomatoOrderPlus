@@ -170,12 +170,16 @@ def _render_live_eval_markdown(summary: dict[str, object]) -> str:
         "",
         backend_note,
         "",
-        "To re-run with a pulled local Ollama model or an OpenAI-compatible API key:",
+        "To re-run with a pulled local Ollama model:",
         "",
         "```bash",
         "ollama pull qwen2.5:1.5b",
         "MODEL_NAME=qwen2.5:1.5b .venv/bin/orderpulse eval --suite live",
         "```",
+        "",
+        "Or with an external OpenAI-compatible provider, set `LLM_API_KEY` and a valid external "
+        "`MODEL_NAME` in `.env`, then run `.venv/bin/orderpulse eval --suite live` without overriding "
+        "`MODEL_NAME`.",
         "",
         "## Sample Case Outcomes",
         "",

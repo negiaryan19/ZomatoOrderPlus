@@ -3,8 +3,6 @@ services:
     build: .
     ports:
       - "8000:8000"
-      # Expose dashboard port on the shared network namespace for `--profile ui`
-      - "8501:8501"
     env_file:
       - .env.example
     environment:
@@ -23,45 +21,6 @@ services:
       timeout: 5s
       retries: 3
       start_period: 120s
-
-  orderpulse-dashboard:
-    profiles: ["ui"]
-    build: .
-    # Share orderpulse-api's loopback namespace so http://127.0.0.1:8000 reaches
-    # the API while keeping credential signing restricted to loopback HTTP / HTTPS.
-    network_mode: "service:orderpulse-api"
-    command:
-      [
-        "streamlit",
-        "run",
-        "dashboard/app.py",
-        "--server.address",
-        "0.0.0.0",
-        "--server.port",
-        "8501",
-      ]
-    env_file:
-      - .env.example
-    environment:
-      PROJECT_ROOT: /app
-      HOME: /home/orderpulse
-      HF_HOME: /home/orderpulse/.cache/huggingface
-      HF_HUB_DISABLE_TELEMETRY: "1"
-      TRUSTED_API_BASE: http://127.0.0.1:8000
-    volumes:
-      - ./data:/app/data
-      - ./artifacts:/app/artifacts
-      - ./reports:/app/reports
-      - hf_cache:/home/orderpulse/.cache/huggingface
-    depends_on:
-      orderpulse-api:
-        condition: service_healthy
-    healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8501/_stcore/health')"]
-      interval: 30s
-      timeout: 5s
-      retries: 3
-      start_period: 30s
 
 volumes:
   hf_cache:
