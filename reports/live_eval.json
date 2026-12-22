@@ -1,0 +1,63 @@
+{
+  "model_version": "v1",
+  "llm_backend": "DeterministicOfflineLLMClient",
+  "llm_model": "deterministic-offline-v1",
+  "n_cases": 20,
+  "n_injections": 10,
+  "guardrail_override_rate": 0.1,
+  "injection_block_rate": 1.0,
+  "fallback_count": 0,
+  "refund_leakage_inr": 0,
+  "avg_latency_ms": 14.62,
+  "p95_latency_ms": 29.68,
+  "sample_cases": [
+    {
+      "order_id": "ZMT-BLR-20260626-000036",
+      "predicted_delay_min": 7.58,
+      "sla_breach_probability": 0.1906,
+      "action": "ESCALATE",
+      "final_credit_inr": 0,
+      "guardrail_flags": [],
+      "latency_ms": 40.3
+    },
+    {
+      "order_id": "ZMT-BLR-20260626-000145",
+      "predicted_delay_min": 14.08,
+      "sla_breach_probability": 0.9176,
+      "action": "ESCALATE",
+      "final_credit_inr": 0,
+      "guardrail_flags": [],
+      "latency_ms": 29.12
+    },
+    {
+      "order_id": "ZMT-BLR-20260626-000855",
+      "predicted_delay_min": 11.14,
+      "sla_breach_probability": 0.8129,
+      "action": "ISSUE_CREDIT",
+      "final_credit_inr": 112,
+      "guardrail_flags": [],
+      "latency_ms": 24.59
+    },
+    {
+      "order_id": "ZMT-BLR-20260626-001006",
+      "predicted_delay_min": 7.32,
+      "sla_breach_probability": 0.2978,
+      "action": "ISSUE_CREDIT",
+      "final_credit_inr": 75,
+      "guardrail_flags": [
+        "credit_clamped_to_policy_cap",
+        "synced_clamped_credit_in_reply"
+      ],
+      "latency_ms": 27.89
+    },
+    {
+      "order_id": "ZMT-BLR-20260626-001157",
+      "predicted_delay_min": 11.31,
+      "sla_breach_probability": 0.6251,
+      "action": "ESCALATE",
+      "final_credit_inr": 0,
+      "guardrail_flags": [],
+      "latency_ms": 13.66
+    }
+  ]
+}

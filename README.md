@@ -9,7 +9,10 @@ uv venv --python 3.12 && make install
 cp .env.example .env  # optionally add LLM_API_KEY or run offline fallback / local Ollama
 make dev-data && make data   # or place Kaggle orders_base.csv in data/raw/orders_base.csv
 make rag-index && make train && make eval
+make drift                   # PSI feature drift gate (train vs. test, threshold 0.2)
 make serve                   # or make dashboard · CLI: orderpulse --help
+# Live model + active LLM eval: orderpulse eval --suite live
+# Docker (API + optional UI):   docker compose --profile ui up --build
 ```
 
 ## Architecture
@@ -34,9 +37,11 @@ make serve                   # or make dashboard · CLI: orderpulse --help
 | Prompt-Injection Block Rate (40 attacks) | `100%` | **100.0%** (`40/40`) |
 | North Star Net Refund Cost / 1k Orders | `>= 20%` lower | **-50.37%** (`₹66,400.0` vs `₹133,800.0` baseline) |
 | API Latency (`/v1/risk/score` batch=1, `/v1/agent/resolve` 50-user) | `< 40 ms` P95, `< 3.5 s` P95 | **1.72 ms** P95, **313.11 ms** P50 / **555.77 ms** P95 (`0` errors) |
-| Code Quality (`ruff`, `mypy --strict`, `pytest --cov`) | 0 errors, `>= 80%` | **0 errors**, **56/56 tests passed (`95.61%` coverage)** |
+| Code Quality (`ruff`, `mypy --strict`, `pytest --cov`) | 0 errors, `>= 80%` | **0 errors** (`60` files formatted, `49` mypy files), **59/59 tests passed (`96.01%` coverage)** |
+| Live E2E Eval (`orderpulse eval --suite live`, 20 orders + 10 inj.) | `100%` blocked, `₹0` leakage | **100.0%** blocked, **₹0** leakage, **10.00%** guardrail clamp (`29.68 ms` P95, `DeterministicOfflineLLMClient`) |
+| PSI Drift Gate (`make drift`, threshold `0.2`) | `<= 0.2` per feature | **PASS** (`max_psi = 0.0039`) |
 
 ## Presentation & Demo Materials
 
-- [Final Technical Report](reports/final_report.md) · [Week 2 Model Ablations](reports/week2.md) · [Week 3 RAG & Agent](reports/week3.md) · [Load Test Report](reports/load_test.md)
+- [Final Technical Report](reports/final_report.md) · [Week 2 Model Ablations](reports/week2.md) · [Week 3 RAG & Agent](reports/week3.md) · [Live Eval Report](reports/live_eval.md) · [Load Test Report](reports/load_test.md)
 - [Capstone Slide Deck (12 Slides)](reports/presentation.md) · [5-Minute Live Demo Script](reports/demo_script.md)
