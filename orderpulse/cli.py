@@ -33,10 +33,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("index", help="Build hybrid FAISS + BM25 policy RAG index.")
 
-    p_eval = sub.add_parser("eval", help="Run model, RAG, and/or agent evaluation suites.")
+    p_eval = sub.add_parser("eval", help="Run model, RAG, agent, and/or live evaluation suites.")
     p_eval.add_argument(
         "--suite",
-        choices=("all", "model", "rag", "agent"),
+        choices=("all", "model", "rag", "agent", "live"),
         default="all",
     )
 
@@ -102,17 +102,23 @@ def main(argv: Sequence[str] | None = None, settings: Settings | None = None) ->
         return 0
 
     if args.command == "eval":
-        from orderpulse.evaluation.agent_eval import run_agent_evaluation
-        from orderpulse.evaluation.model_eval import run_model_evaluation
-        from orderpulse.evaluation.rag_eval import run_rag_evaluation
-
         suite = str(args.suite)
         if suite in {"all", "model"}:
+            from orderpulse.evaluation.model_eval import run_model_evaluation
+
             run_model_evaluation(cfg)
         if suite in {"all", "rag"}:
+            from orderpulse.evaluation.rag_eval import run_rag_evaluation
+
             run_rag_evaluation(cfg)
         if suite in {"all", "agent"}:
+            from orderpulse.evaluation.agent_eval import run_agent_evaluation
+
             run_agent_evaluation(cfg)
+        if suite == "live":
+            from orderpulse.evaluation.live_eval import run_live_evaluation
+
+            run_live_evaluation(cfg)
         return 0
 
     if args.command == "serve":
