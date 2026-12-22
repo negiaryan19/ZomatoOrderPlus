@@ -106,17 +106,18 @@ flowchart LR
 ---
 
 ## Slide 11 — Ops Manager Dashboard & MLOps (`dashboard/app.py`, CI, Docker)
-- **Streamlit Ops Center (`make dashboard`):**
+- **Streamlit Ops Center (`make dashboard` / `orderpulse dashboard`):**
   1. **Zone Risk Heatmap** (`st.map` + per-zone SLA breach summary via `ops_snapshot.py`).
   2. **Live Risk + Conformal Scorer** displaying `[low, high]` delay intervals & IG drivers.
-  3. **Guarded Agent Tester** with Hinglish, over-refund clamp, and prompt-injection presets.
-  4. **Credit Ledger & Audit Log Viewer** + rendered evaluation figures.
-- **Engineering Rigor:** `ruff check` (`0` errors), `mypy --strict orderpulse/` (`47` files, `0` issues), `pytest --cov=orderpulse` (**56/56 passing, 95.61% coverage**), WAL-mode SQLite ledger + HITL escalation queue, GitHub Actions CI (`.github/workflows/ci.yml`), unified `orderpulse` CLI, and non-root Docker containerization (`Dockerfile`, `docker-compose.yml`).
+  3. **Guarded Agent Tester** with Hinglish, over-refund clamp, prompt-injection presets, and live **SSE streaming**.
+  4. **Escalation Queue** backed by WAL-mode SQLite for operator human-in-the-loop resolution.
+  5. **Credit Ledger & Audit Log Viewer** + rendered evaluation figures.
+- **Engineering Rigor:** `ruff check` (`0` errors, `60` formatted files), `mypy --strict orderpulse/` (`49` files, `0` issues), `pytest --cov=orderpulse` (**60/60 passing, 96.11% coverage**), automated PSI drift gate (`make drift`, `max_psi = 0.0039`), live predictor + active LLM suite (`orderpulse eval --suite live`, `reports/live_eval.md`), GitHub Actions CI (`.github/workflows/ci.yml`), unified `orderpulse` CLI, and non-root Docker packaging with optional UI overlay (`docker compose -f docker-compose.yml -f docker-compose.ui.yml up`).
 
 ---
 
 ## Slide 12 — Production Readiness & Next Milestones
 - **Immediate External Swaps (Ready Out-of-the-Box):**
   1. Place Kaggle `orders_base.csv` in `data/raw/` and run `make data && make train && make eval`.
-  2. Pull a local Ollama model (`ollama pull llama3.1:8b` or `qwen2.5:0.5b`) or set `LLM_API_KEY` in `.env` — `create_app_container` auto-selects it without code edits.
+  2. **Local Ollama:** pull a model (`ollama pull qwen2.5:1.5b`) and run `MODEL_NAME=qwen2.5:1.5b .venv/bin/orderpulse eval --suite live`. **External API provider:** set `LLM_API_KEY` and a valid external `MODEL_NAME` in `.env`, then run `.venv/bin/orderpulse eval --suite live` (no `MODEL_NAME` override prefix).
 - **Future Enhancements:** Online shadow deployment comparing `orderpulse-net-v1` vs challenger weights, automated PSI alerting webhook, and multilingual voice-ticket transcription ingestion.

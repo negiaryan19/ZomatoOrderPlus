@@ -1,7 +1,9 @@
 """Tests for the unified OrderPulse CLI dispatcher."""
 
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
+
+import pytest
 
 from orderpulse.cli import build_parser, main
 from orderpulse.config import Settings
@@ -39,6 +41,33 @@ def test_cli_dev_data_and_dispatch(tmp_path: Path) -> None:
         mock_me.assert_called_once_with(cfg)
         mock_re.assert_called_once_with(cfg)
         mock_ae.assert_called_once_with(cfg)
+
+    with patch("orderpulse.evaluation.live_eval.run_live_evaluation") as mock_live:
+        assert main(["eval", "--suite", "live"], settings=cfg) == 0
+        mock_live.assert_called_once_with(cfg)
+
+    with patch(
+        "orderpulse.evaluation.drift.run_drift_check",
+        return_value={"passed": True},
+    ) as mock_drift_ok:
+        assert main(["drift", "--threshold", "0.25"], settings=cfg) == 0
+        mock_drift_ok.assert_called_once_with(settings=cfg, threshold=0.25)
+
+    with patch(
+        "orderpulse.evaluation.drift.run_drift_check",
+        return_value={"passed": False},
+    ) as mock_drift_fail:
+        assert main(["drift"], settings=cfg) == 1
+        mock_drift_fail.assert_called_once_with(settings=cfg, threshold=0.2)
+
+    mock_proc = MagicMock(returncode=0)
+    with patch("orderpulse.cli.subprocess.run", return_value=mock_proc) as mock_run:
+        assert main(["dashboard", "--port", "8600"], settings=cfg) == 0
+        called_cmd = mock_run.call_args.args[0]
+        assert "streamlit" in called_cmd and "8600" in called_cmd
+
+    with pytest.raises(ValueError, match="Dashboard port"):
+        main(["dashboard", "--port", "0"], settings=cfg)
 
     with patch("uvicorn.run") as mock_uvicorn:
         assert main(["serve", "--host", "0.0.0.0", "--port", "9000"], settings=cfg) == 0
