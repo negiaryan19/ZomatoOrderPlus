@@ -512,3 +512,91 @@ def test_calibration_edge_cases_and_strong_wolfe() -> None:
     assert conformal_interval_coverage(np.array([]), np.array([]), 1.0) == 0.0
     assert ece(np.array([], dtype=np.float32), np.array([], dtype=np.float32)) == 0.0
     assert calibrate_logits(np.array([0.0], dtype=np.float32), temperature=1000.0).shape == (1,)
+
+
+def test_model_registry_lifecycle_and_predictor_live_cache(
+    sample_raw_csv: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cover registry overwrite/rollback/errors, custom version sort, live LRU note cache, and precomputed emb."""
+    from orderpulse.models.registry import _version_sort_key
+
+    assert _version_sort_key("custom_tag")[0] == 0
+    assert _version_sort_key("v2") < _version_sort_key("v10")
+
+    empty_reg = ModelRegistry(tmp_path / "empty_models")
+    with pytest.raises(FileNotFoundError, match="No model versions"):
+        empty_reg.get_promoted_version()
+    with pytest.raises(FileNotFoundError, match="missing model version"):
+        empty_reg.promote("v99")
+
+    _, pipeline, _ = _build_mini_features(sample_raw_csv)
+    vocab_sizes = {c: len(pipeline.cat_vocabs[c]) for c in CATEGORICAL_FEATURE_COLS}
+    arch = ModelArchConfig(vocab_sizes=vocab_sizes)
+    model = OrderPulseNet(arch)
+
+    reg = ModelRegistry(tmp_path / "models_lc")
+    reg.save("v1", model, arch, {"mae": 4.0}, {"temperature": 1.0, "tau_star": 0.5}, pipeline)
+    # Overwrite existing version cleanly (exercises backup + cleanup path)
+    reg.save("v1", model, arch, {"mae": 3.0}, {"temperature": 1.1, "tau_star": 0.45}, pipeline)
+    assert reg.load("v1").metrics["mae"] == 3.0
+    reg.promote("v1")
+    assert reg.get_promoted_version() == "v1"
+
+    # Rollback restores previous version if directory swap fails
+    orig_replace = Path.replace
+
+    def _fail_second_swap(self: Path, target: Path) -> Path:
+        if ".staging_" in self.name and target.name == "v1":
+            raise OSError("simulated swap failure")
+        return orig_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", _fail_second_swap)
+    with pytest.raises(OSError, match="simulated swap failure"):
+        reg.save("v1", model, arch, {"mae": 1.0}, {"temperature": 1.0, "tau_star": 0.5}, pipeline)
+    monkeypatch.setattr(Path, "replace", orig_replace)
+    assert reg.load("v1").metrics["mae"] == 3.0
+
+    # Verify live LRU note cache hit, eviction, cache lookup hit, and precomputed embedding path
+    encode_calls: list[str] = []
+
+    class _FakeEncoder:
+        def encode(self, texts: list[str], **kwargs: object) -> np.ndarray:
+            _ = kwargs
+            encode_calls.append(texts[0])
+            vec = np.zeros((1, TEXT_EMBEDDING_DIM), dtype=np.float32)
+            vec[0, len(encode_calls) % TEXT_EMBEDDING_DIM] = 1.0
+            return vec
+
+    static_vec = np.full((TEXT_EMBEDDING_DIM,), 0.01, dtype=np.float32)
+    predictor = OrderPulsePredictor(
+        bundle=reg.load("v1"),
+        note_embedding_lookup={"known note": static_vec},
+        text_encoder=_FakeEncoder(),
+    )
+    predictor._max_live_cache_entries = 2
+    assert np.allclose(predictor._encode_note_fast("known note"), static_vec.reshape(1, -1))
+    e1 = predictor._encode_note_fast("unseen one")
+    e2 = predictor._encode_note_fast("unseen one")
+    assert np.allclose(e1, e2) and encode_calls == ["unseen one"]
+    predictor._encode_note_fast("unseen two")
+    predictor._encode_note_fast("unseen three")
+    assert "unseen one" not in predictor._live_note_cache
+    assert len(predictor._live_note_cache) == 2
+
+    # Precomputed kitchen_note_embedding bypasses encoder completely
+    pre_emb = [0.02] * TEXT_EMBEDDING_DIM
+    pred = predictor.predict_sync(
+        OrderFeatures(
+            order_id="ZMT-BLR-20260615-000999",
+            restaurant_id="RST-BLR-0001",
+            zone_id="BLR-ZONE-01",
+            order_placed_at=datetime.now(UTC),
+            distance_km=3.5,
+            weather="Sunny",
+            traffic_density="Low",
+            kitchen_note="never encoded",
+            kitchen_note_embedding=pre_emb,
+        )
+    )
+    assert pred.order_id == "ZMT-BLR-20260615-000999"
+    assert "never encoded" not in encode_calls
