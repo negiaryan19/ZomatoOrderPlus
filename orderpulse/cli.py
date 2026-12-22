@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import subprocess
+import sys
 from collections.abc import Sequence
+from pathlib import Path
 
 from orderpulse.config import Settings, get_settings
 from orderpulse.core.logging import configure_logging
@@ -40,6 +43,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve = sub.add_parser("serve", help="Run the FastAPI serving application.")
     p_serve.add_argument("--host", default="127.0.0.1")
     p_serve.add_argument("--port", type=int, default=8000)
+
+    p_dash = sub.add_parser("dashboard", help="Launch the Streamlit Ops Manager dashboard.")
+    p_dash.add_argument("--port", type=int, default=8501)
+
+    p_drift = sub.add_parser("drift", help="Check train vs. test PSI feature drift.")
+    p_drift.add_argument("--threshold", type=float, default=0.2)
 
     p_load = sub.add_parser("load-test", help="Benchmark live OrderPulse API throughput.")
     p_load.add_argument("--base-url", default="http://127.0.0.1:8000")
@@ -116,6 +125,31 @@ def main(argv: Sequence[str] | None = None, settings: Settings | None = None) ->
             log_level=cfg.log_level.lower(),
         )
         return 0
+
+    if args.command == "dashboard":
+        port = int(args.port)
+        if not (1 <= port <= 65535):
+            raise ValueError(f"Dashboard port must be in 1..65535, got {port}")
+        app_path = cfg.resolve_path(Path("dashboard/app.py"))
+        completed = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "streamlit",
+                "run",
+                str(app_path),
+                "--server.port",
+                str(port),
+            ],
+            check=False,
+        )
+        return int(completed.returncode)
+
+    if args.command == "drift":
+        from orderpulse.evaluation.drift import run_drift_check
+
+        report = run_drift_check(settings=cfg, threshold=float(args.threshold))
+        return 0 if bool(report["passed"]) else 1
 
     if args.command == "load-test":
         from orderpulse.evaluation.load_test import run_load_test

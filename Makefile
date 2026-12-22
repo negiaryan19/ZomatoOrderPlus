@@ -1,4 +1,4 @@
-.PHONY: install dev-data data rag-index train eval serve dashboard test lint format typecheck check clean all
+.PHONY: install dev-data data rag-index train eval drift serve dashboard test lint format typecheck check clean all
 
 PYTHON := .venv/bin/python
 UV := uv
@@ -22,6 +22,9 @@ eval:
 	$(PYTHON) -m orderpulse.evaluation.model_eval
 	$(PYTHON) -m orderpulse.evaluation.rag_eval
 	$(PYTHON) -m orderpulse.evaluation.agent_eval
+
+drift:
+	$(PYTHON) -m orderpulse.evaluation.drift
 
 serve:
 	$(PYTHON) -m uvicorn orderpulse.api.main:app --host 0.0.0.0 --port 8000
