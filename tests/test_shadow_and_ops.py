@@ -144,6 +144,35 @@ def test_shadow_eval_compare_gates_and_errors(
     )
     assert len(tiny_mae_failures) == 1 and "MAE regressed" in tiny_mae_failures[0]
 
+    # End-to-end rounding boundary check via predict_dataset -> _evaluate_bundle_on_test -> compare
+    call_idx = {"n": 0}
+
+    def _stub_predict_dataset(
+        model: object, loader: object
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        _ = (model, loader)
+        n = len(
+            pd.read_parquet(cfg.resolve_path(cfg.processed_dir) / "features.parquet").query(
+                "split == 'test'"
+            )
+        )
+        err = 2.50001 if call_idx["n"] == 0 else 2.50004
+        call_idx["n"] += 1
+        y_reg = np.zeros(n, dtype=np.float32)
+        p_reg = np.full(n, err, dtype=np.float32)
+        logits = np.zeros(n, dtype=np.float32)
+        y_cls = np.array([i % 2 for i in range(n)], dtype=np.float32)
+        return p_reg, logits, y_reg, y_cls
+
+    with patch.object(shadow, "predict_dataset", side_effect=_stub_predict_dataset):
+        rep_tiny = shadow.compare_champion_vs_challenger(
+            "v2", champion_version="v1", settings=cfg, max_mae_regression=0.0
+        )
+    assert rep_tiny["passed"] is False
+    assert any("MAE regressed" in msg for msg in cast(list[str], rep_tiny["failures"]))
+    assert cast(dict[str, object], rep_tiny["champion"])["mae"] == 2.5
+    assert cast(dict[str, object], rep_tiny["challenger"])["mae"] == 2.5
+
     with patch.object(
         shadow,
         "compare_champion_vs_challenger",
