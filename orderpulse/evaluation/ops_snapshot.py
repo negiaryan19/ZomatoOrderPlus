@@ -84,7 +84,7 @@ def read_recent_jsonl(path: Path, limit: int = 100) -> list[dict[str, object]]:
 def load_eval_reports(reports_dir: Path) -> dict[str, dict[str, object]]:
     """Load saved JSON evaluation reports from ``reports/`` if present."""
     loaded: dict[str, dict[str, object]] = {}
-    for name in ("model_eval", "rag_eval", "agent_eval"):
+    for name in ("model_eval", "rag_eval", "agent_eval", "drift_report", "live_eval"):
         p = reports_dir / f"{name}.json"
         if p.exists():
             loaded[name] = cast(dict[str, object], json.loads(p.read_text(encoding="utf-8")))
