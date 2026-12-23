@@ -51,14 +51,37 @@ def test_cli_dev_data_and_dispatch(tmp_path: Path) -> None:
         return_value={"passed": True},
     ) as mock_drift_ok:
         assert main(["drift", "--threshold", "0.25"], settings=cfg) == 0
-        mock_drift_ok.assert_called_once_with(settings=cfg, threshold=0.25)
+        mock_drift_ok.assert_called_once_with(settings=cfg, threshold=0.25, webhook_url=None)
 
     with patch(
         "orderpulse.evaluation.drift.run_drift_check",
         return_value={"passed": False},
     ) as mock_drift_fail:
-        assert main(["drift"], settings=cfg) == 1
-        mock_drift_fail.assert_called_once_with(settings=cfg, threshold=0.2)
+        assert main(["drift", "--webhook-url", "https://hooks.example.com/d"], settings=cfg) == 1
+        mock_drift_fail.assert_called_once_with(
+            settings=cfg, threshold=0.2, webhook_url="https://hooks.example.com/d"
+        )
+
+    with patch(
+        "orderpulse.models.shadow.compare_champion_vs_challenger",
+        return_value={"passed": True},
+    ) as mock_shadow_ok:
+        assert main(["shadow-eval", "--champion", "v1", "--challenger", "v2"], settings=cfg) == 0
+        mock_shadow_ok.assert_called_once_with(
+            challenger_version="v2",
+            champion_version="v1",
+            settings=cfg,
+            max_mae_regression=0.0,
+            max_ece_regression=0.005,
+            max_stormy_mae_regression=0.10,
+            max_pr_auc_regression=0.01,
+        )
+
+    with patch(
+        "orderpulse.models.shadow.compare_champion_vs_challenger",
+        return_value={"passed": False},
+    ):
+        assert main(["shadow-eval", "--challenger", "v2"], settings=cfg) == 1
 
     mock_proc = MagicMock(returncode=0)
     with patch("orderpulse.cli.subprocess.run", return_value=mock_proc) as mock_run:
