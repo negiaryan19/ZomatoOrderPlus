@@ -68,6 +68,7 @@ class Settings(BaseSettings):
     embedding_model_name: str = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 
     model_version: str = ""
+    shadow_model_version: str = ""
     agent_timeout_seconds: float = 2.5
     api_rate_limit_per_min: int = 60
     api_auth_token: str = "orderpulse-local-dev-token"

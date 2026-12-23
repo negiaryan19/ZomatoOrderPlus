@@ -48,6 +48,15 @@ _REQ_LATENCY = Histogram(
     ["endpoint"],
     buckets=(0.005, 0.01, 0.02, 0.04, 0.1, 0.25, 0.5, 1.0, 2.5, 3.5, 5.0),
 )
+_SHADOW_DELAY_DIFF = Histogram(
+    "orderpulse_shadow_delay_diff_minutes",
+    "Absolute delay prediction delta between champion and shadow challenger models",
+    buckets=(0.1, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0),
+)
+_SHADOW_ERRORS = Counter(
+    "orderpulse_shadow_errors_total",
+    "Errors encountered during non-blocking shadow challenger scoring",
+)
 
 
 class SlidingWindowRateLimiter:
@@ -336,6 +345,31 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
         """Expose Prometheus request counters and latency histograms."""
         return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
+    shadow_tasks: set[asyncio.Task[None]] = set()
+
+    async def _run_shadow_score(
+        shadow_pred_obj: AppContainer,
+        features: OrderFeatures,
+        champion_delay_min: float,
+    ) -> None:
+        challenger = shadow_pred_obj.shadow_predictor
+        if challenger is None:
+            return
+        try:
+            shadow_pred = await challenger.predict(features)
+            delta = abs(shadow_pred.predicted_delay_min - champion_delay_min)
+            _SHADOW_DELAY_DIFF.observe(delta)
+            _logger.debug(
+                "shadow_score_compared",
+                order_id=features.order_id,
+                champion_delay_min=champion_delay_min,
+                shadow_delay_min=shadow_pred.predicted_delay_min,
+                abs_diff_min=round(delta, 4),
+            )
+        except Exception as exc:
+            _SHADOW_ERRORS.inc()
+            _logger.warning("shadow_score_failed", order_id=features.order_id, error=str(exc))
+
     @application.post(
         "/v1/risk/score",
         response_model=RiskScoreResponse,
@@ -347,7 +381,14 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
     ) -> RiskScoreResponse:
         """Predict delivery delay and calibrated SLA breach probability for a live order."""
         t0 = time.perf_counter()
-        pred = await ctx.predictor.predict(_to_order_features(payload))
+        order_features = _to_order_features(payload)
+        pred = await ctx.predictor.predict(order_features)
+        if ctx.shadow_predictor is not None:
+            task = asyncio.create_task(
+                _run_shadow_score(ctx, order_features, pred.predicted_delay_min)
+            )
+            shadow_tasks.add(task)
+            task.add_done_callback(shadow_tasks.discard)
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         return _to_risk_response(pred, elapsed_ms)
 
