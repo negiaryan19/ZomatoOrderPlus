@@ -131,12 +131,18 @@ def test_shadow_eval_compare_gates_and_errors(
     assert "PASS — eligible for promotion" in md_text
     assert shadow.main(["--champion", "v1", "--challenger", "v2"], settings=cfg) == 0
 
-    # Gate failures across all 4 checks
+    # Gate failures across all 4 checks + sub-rounding precision check
     failures = shadow.evaluate_promotion_gates(
         {"mae": 2.5, "ece_calibrated": 0.01, "stormy_festival_mae": 2.6, "pr_auc": 0.94},
         {"mae": 3.0, "ece_calibrated": 0.03, "stormy_festival_mae": 3.1, "pr_auc": 0.88},
     )
     assert len(failures) == 4
+    tiny_mae_failures = shadow.evaluate_promotion_gates(
+        {"mae": 2.50001, "ece_calibrated": 0.01, "stormy_festival_mae": 2.6, "pr_auc": 0.94},
+        {"mae": 2.50004, "ece_calibrated": 0.01, "stormy_festival_mae": 2.6, "pr_auc": 0.94},
+        max_mae_regression=0.0,
+    )
+    assert len(tiny_mae_failures) == 1 and "MAE regressed" in tiny_mae_failures[0]
 
     with patch.object(
         shadow,
@@ -201,27 +207,63 @@ async def test_shadow_runtime_scoring_api(sample_raw_csv: Path, tmp_path: Path) 
         "traffic_density": "Jam",
     }
     transport = httpx.ASGITransport(app=app)
+    from orderpulse.api.main import _SHADOW_DELAY_DIFF, _SHADOW_ERRORS
+
+    def _hist_count() -> float:
+        for sample in _SHADOW_DELAY_DIFF.collect()[0].samples:
+            if sample.name == "orderpulse_shadow_delay_diff_minutes_count":
+                return float(sample.value)
+        return 0.0
+
+    def _err_count() -> float:
+        for sample in _SHADOW_ERRORS.collect()[0].samples:
+            if sample.name == "orderpulse_shadow_errors_total":
+                return float(sample.value)
+        return 0.0
+
+    ok_done = asyncio.Event()
+    orig_predict = chall.predict
+
+    async def _tracked_predict(order: OrderFeatures) -> RiskPrediction:
+        try:
+            return await orig_predict(order)
+        finally:
+            ok_done.set()
+
+    container.shadow_predictor = cast(
+        OrderPulsePredictor,
+        type("_TrackedPred", (), {"predict": staticmethod(_tracked_predict)})(),
+    )
+    err_done = asyncio.Event()
+
     async with (
         app.router.lifespan_context(app),
         httpx.AsyncClient(transport=transport, base_url="http://test") as client,
     ):
+        before_hist = _hist_count()
+        before_err = _err_count()
         resp = await client.post("/v1/risk/score", json=payload)
         assert resp.status_code == 200
-        await asyncio.sleep(0.05)
+        await asyncio.wait_for(ok_done.wait(), timeout=5.0)
+        await asyncio.sleep(0)
+        assert _hist_count() == before_hist + 1.0
+        assert _err_count() == before_err
 
         # Failing shadow predictor must never break live /v1/risk/score response
         class _BrokenPredictor:
             async def predict(self, order: OrderFeatures) -> RiskPrediction:
                 _ = order
-                raise RuntimeError("shadow boom")
+                try:
+                    raise RuntimeError("shadow boom")
+                finally:
+                    err_done.set()
 
         container.shadow_predictor = cast(OrderPulsePredictor, _BrokenPredictor())
         resp2 = await client.post("/v1/risk/score", json=payload)
         assert resp2.status_code == 200
-        await asyncio.sleep(0.05)
-        metrics = await client.get("/metrics")
-        assert "orderpulse_shadow_delay_diff_minutes" in metrics.text
-        assert "orderpulse_shadow_errors_total" in metrics.text
+        await asyncio.wait_for(err_done.wait(), timeout=5.0)
+        await asyncio.sleep(0)
+        assert _err_count() == before_err + 1.0
 
 
 def test_drift_webhook_validation_and_delivery(
@@ -292,7 +334,25 @@ def test_drift_webhook_validation_and_delivery(
         assert rep_fail["webhook_sent"] is True
         assert mock_post.call_args.kwargs["follow_redirects"] is False
 
-    # HTTP error logs failure cleanly without crashing alert report
+    # HTTP error with secret token in query/path must sanitize webhook_error (never leak URL)
+    secret_url = "https://hooks.example.com/drift?token=super-secret-value"
+    fake_503_req = httpx.Request("POST", secret_url)
+    fake_503_resp = httpx.Response(503, request=fake_503_req)
+    with patch(
+        "orderpulse.evaluation.drift.httpx.post",
+        side_effect=httpx.HTTPStatusError("503", request=fake_503_req, response=fake_503_resp),
+    ):
+        rep_status_err = drift.run_drift_check(
+            settings=cfg,
+            threshold=0.2,
+            features=("distance_km",),
+            webhook_url=secret_url,
+        )
+        assert rep_status_err["passed"] is False
+        assert rep_status_err["webhook_sent"] is False
+        assert rep_status_err["webhook_error"] == "HTTPStatusError (status=503)"
+        assert "super-secret-value" not in str(rep_status_err["webhook_error"])
+
     with patch(
         "orderpulse.evaluation.drift.httpx.post",
         side_effect=httpx.ConnectError("timeout"),
@@ -301,11 +361,12 @@ def test_drift_webhook_validation_and_delivery(
             settings=cfg,
             threshold=0.2,
             features=("distance_km",),
-            webhook_url="https://hooks.example.com/drift",
+            webhook_url=secret_url,
         )
         assert rep_err["passed"] is False
         assert rep_err["webhook_sent"] is False
-        assert "timeout" in str(rep_err["webhook_error"])
+        assert rep_err["webhook_error"] == "ConnectError"
+        assert "super-secret-value" not in str(rep_err["webhook_error"])
 
 
 @pytest.mark.asyncio

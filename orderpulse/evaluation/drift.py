@@ -73,8 +73,10 @@ def _send_drift_webhook(webhook_url: str, report: dict[str, object]) -> tuple[bo
         resp = httpx.post(webhook_url, json=payload, timeout=5.0, follow_redirects=False)
         resp.raise_for_status()
         return True, None
+    except httpx.HTTPStatusError as exc:
+        return False, f"HTTPStatusError (status={exc.response.status_code})"
     except httpx.HTTPError as exc:
-        return False, str(exc)
+        return False, type(exc).__name__
 
 
 def run_drift_check(

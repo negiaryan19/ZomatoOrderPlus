@@ -79,18 +79,39 @@ def _evaluate_bundle_on_test(
 
     return {
         "version": bundle.version,
-        "mae": round(mae, 4),
-        "rmse": round(rmse, 4),
-        "pr_auc": round(pr_auc, 4),
-        "f1": round(f1, 4),
-        "ece_calibrated": round(ece_cal, 4),
-        "stormy_festival_mae": round(stormy_festival_mae, 4),
-        "conformal_q90": round(bundle.conformal_q90, 4)
-        if bundle.conformal_q90 is not None
-        else None,
-        "conformal_test_coverage": round(conformal_cov, 4) if conformal_cov is not None else None,
-        "tau_star": round(float(bundle.optimal_threshold), 4),
-        "test_savings_per_1k_inr": round(float(savings_1k), 2),
+        "mae": mae,
+        "rmse": rmse,
+        "pr_auc": pr_auc,
+        "f1": f1,
+        "ece_calibrated": ece_cal,
+        "stormy_festival_mae": stormy_festival_mae,
+        "conformal_q90": bundle.conformal_q90,
+        "conformal_test_coverage": conformal_cov,
+        "tau_star": float(bundle.optimal_threshold),
+        "test_savings_per_1k_inr": float(savings_1k),
+    }
+
+
+def _round_metrics_for_report(metrics: dict[str, object]) -> dict[str, object]:
+    """Return display-rounded copy of raw evaluation metrics."""
+
+    def _opt_round(val: object, digits: int = 4) -> float | None:
+        if val is None:
+            return None
+        return round(float(cast(int | float, val)), digits)
+
+    return {
+        "version": metrics["version"],
+        "mae": _opt_round(metrics["mae"], 4),
+        "rmse": _opt_round(metrics["rmse"], 4),
+        "pr_auc": _opt_round(metrics["pr_auc"], 4),
+        "f1": _opt_round(metrics["f1"], 4),
+        "ece_calibrated": _opt_round(metrics["ece_calibrated"], 4),
+        "stormy_festival_mae": _opt_round(metrics["stormy_festival_mae"], 4),
+        "conformal_q90": _opt_round(metrics["conformal_q90"], 4),
+        "conformal_test_coverage": _opt_round(metrics["conformal_test_coverage"], 4),
+        "tau_star": _opt_round(metrics["tau_star"], 4),
+        "test_savings_per_1k_inr": _opt_round(metrics["test_savings_per_1k_inr"], 2),
     }
 
 
@@ -256,8 +277,8 @@ def compare_champion_vs_challenger(
     passed = len(failures) == 0
     report: dict[str, object] = {
         "test_rows": len(test_df),
-        "champion": champ_metrics,
-        "challenger": chall_metrics,
+        "champion": _round_metrics_for_report(champ_metrics),
+        "challenger": _round_metrics_for_report(chall_metrics),
         "deltas": deltas,
         "gates": {
             "max_mae_regression": max_mae_regression,
