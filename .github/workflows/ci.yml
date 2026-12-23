@@ -34,3 +34,10 @@ jobs:
 
       - name: Run test suite with coverage gate (>= 80%)
         run: .venv/bin/python -m pytest -q --cov=orderpulse
+
+      - name: Validate Docker Compose configs
+        run: |
+          docker compose config -q
+          ! docker compose config | grep -q "8501"
+          docker compose -f docker-compose.yml -f docker-compose.ui.yml config -q
+          docker compose -f docker-compose.yml -f docker-compose.ui.yml config | grep -q "8501"
