@@ -34,3 +34,16 @@ jobs:
 
       - name: Run test suite with coverage gate (>= 80%)
         run: .venv/bin/python -m pytest -q --cov=orderpulse
+
+      - name: Validate Docker Compose configs
+        run: |
+          docker compose config -q
+          if docker compose config | grep -q "8501"; then
+            echo "ERROR: API-only docker-compose.yml must not publish port 8501"
+            exit 1
+          fi
+          docker compose -f docker-compose.yml -f docker-compose.ui.yml config -q
+          if ! docker compose -f docker-compose.yml -f docker-compose.ui.yml config | grep -q "8501"; then
+            echo "ERROR: UI compose overlay must publish port 8501"
+            exit 1
+          fi

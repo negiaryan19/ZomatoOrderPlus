@@ -372,6 +372,53 @@ def main() -> None:
             audit_rows = read_recent_jsonl(artifacts_dir / "audit_log.jsonl", limit=30)
             st.dataframe(pd.DataFrame(audit_rows), width="stretch")
 
+        drift_rep = reports.get("drift_report", {})
+        live_rep = reports.get("live_eval", {})
+        if drift_rep or live_rep:
+            st.subheader("PSI Drift Gate & Live E2E Health")
+            d_col, l_col = st.columns(2)
+            with d_col:
+                if drift_rep:
+                    d_status = "PASS" if drift_rep.get("passed") else "ALERT"
+                    st.metric(
+                        "PSI Drift Status",
+                        d_status,
+                        delta=f"max PSI {drift_rep.get('max_psi', 'N/A')} (thr {drift_rep.get('threshold', 'N/A')})",
+                    )
+                    psi_map = drift_rep.get("psi")
+                    if isinstance(psi_map, dict) and psi_map:
+                        psi_rows = [{"feature": k, "psi": v} for k, v in psi_map.items()]
+                        st.dataframe(pd.DataFrame(psi_rows), width="stretch")
+                else:
+                    st.info("Run `make drift` to generate `reports/drift_report.json`.")
+            with l_col:
+                if live_rep:
+                    block_raw = live_rep.get("injection_block_rate")
+                    block_txt = (
+                        f"{float(block_raw):.0%}"
+                        if isinstance(block_raw, int | float) and not isinstance(block_raw, bool)
+                        else "N/A"
+                    )
+                    m1, m2, m3 = st.columns(3)
+                    m1.metric("Live LLM Backend", str(live_rep.get("llm_backend", "N/A")))
+                    m2.metric("Injection Block", block_txt)
+                    m3.metric("Live P95", f"{live_rep.get('p95_latency_ms', 'N/A')} ms")
+                    override_raw = live_rep.get("guardrail_override_rate", 0.0)
+                    override_txt = (
+                        f"{float(override_raw):.2%}"
+                        if isinstance(override_raw, int | float)
+                        and not isinstance(override_raw, bool)
+                        else "N/A"
+                    )
+                    st.caption(
+                        f"Orders: {live_rep.get('n_cases', 'N/A')} · "
+                        f"Injections: {live_rep.get('n_injections', 'N/A')} · "
+                        f"Guardrail Clamp Rate: {override_txt} · "
+                        f"Leakage: ₹{live_rep.get('refund_leakage_inr', 'N/A')}"
+                    )
+                else:
+                    st.info("Run `make live-eval` to generate `reports/live_eval.json`.")
+
         fig_dir = reports_dir / "figures"
         if fig_dir.exists():
             imgs = sorted(fig_dir.glob("*.png"))

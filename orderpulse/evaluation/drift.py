@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import math
+import socket
 from collections.abc import Sequence
+from urllib.parse import urlparse
 
+import httpx
 import numpy as np
 import pandas as pd
 
@@ -24,11 +28,63 @@ DEFAULT_DRIFT_FEATURES: tuple[str, ...] = (
 )
 
 
+def _validate_webhook_url(url: str) -> str:
+    """Allow only HTTPS webhook URLs resolving exclusively to globally routable IPs."""
+    cleaned = url.strip()
+    parsed = urlparse(cleaned)
+    if parsed.scheme != "https" or not parsed.hostname:
+        raise ValueError(f"Drift webhook URL must use https:// with a valid host, got {url!r}")
+    host = parsed.hostname.lower().rstrip(".")
+    if host == "localhost" or host.endswith(".local"):
+        raise ValueError(f"Drift webhook URL must not target local host {host!r}")
+    try:
+        literal_ip = ipaddress.ip_address(host)
+    except ValueError:
+        literal_ip = None
+    if literal_ip is not None:
+        if not literal_ip.is_global:
+            raise ValueError(f"Drift webhook URL IP must be globally routable: {host}")
+        return cleaned
+
+    port = parsed.port or 443
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise ValueError(f"Could not resolve drift webhook host {host!r}: {exc}") from exc
+    if not infos:
+        raise ValueError(f"Drift webhook host {host!r} resolved to no IP addresses")
+    for _, _, _, _, sockaddr in infos:
+        resolved = ipaddress.ip_address(sockaddr[0])
+        if not resolved.is_global:
+            raise ValueError(f"Drift webhook host {host!r} resolves to non-global IP {resolved}")
+    return cleaned
+
+
+def _send_drift_webhook(webhook_url: str, report: dict[str, object]) -> tuple[bool, str | None]:
+    """Post structured drift alert payload over validated HTTPS without following redirects."""
+    payload = {
+        "event": "orderpulse_drift_alert",
+        "threshold": report["threshold"],
+        "max_psi": report["max_psi"],
+        "alerts": report["alerts"],
+        "psi": report["psi"],
+    }
+    try:
+        resp = httpx.post(webhook_url, json=payload, timeout=5.0, follow_redirects=False)
+        resp.raise_for_status()
+        return True, None
+    except httpx.HTTPStatusError as exc:
+        return False, f"HTTPStatusError (status={exc.response.status_code})"
+    except httpx.HTTPError as exc:
+        return False, type(exc).__name__
+
+
 def run_drift_check(
     settings: Settings | None = None,
     threshold: float = 0.2,
     features: tuple[str, ...] = DEFAULT_DRIFT_FEATURES,
     write_report: bool = True,
+    webhook_url: str | None = None,
 ) -> dict[str, object]:
     """Compare train vs. test feature distributions with PSI and evaluate alert threshold.
 
@@ -37,12 +93,14 @@ def run_drift_check(
         threshold: Maximum allowed PSI per feature before flagging drift.
         features: Numeric feature column names to monitor.
         write_report: When ``True``, write JSON report to ``reports/drift_report.json``.
+        webhook_url: Optional HTTPS webhook URL notified when drift alerts fire.
 
     Returns:
         Structured drift report dict containing ``psi``, ``max_psi``, ``alerts``, and ``passed``.
     """
     if not math.isfinite(threshold) or threshold < 0.0:
         raise ValueError(f"Drift threshold must be a finite non-negative number, got {threshold}")
+    validated_webhook = _validate_webhook_url(webhook_url) if webhook_url is not None else None
 
     cfg = settings or get_settings()
     configure_logging(cfg.log_level)
@@ -103,6 +161,13 @@ def run_drift_check(
         "passed": passed,
     }
 
+    if validated_webhook is not None and not passed:
+        sent, err = _send_drift_webhook(validated_webhook, report)
+        report["webhook_sent"] = sent
+        if err is not None:
+            report["webhook_error"] = err
+            _logger.warning("drift_webhook_failed", error=err)
+
     if write_report:
         reports_dir = cfg.resolve_path(cfg.reports_dir)
         reports_dir.mkdir(parents=True, exist_ok=True)
@@ -133,8 +198,18 @@ def main(argv: Sequence[str] | None = None, settings: Settings | None = None) ->
         default=0.2,
         help="Maximum allowed PSI per feature before triggering a drift alert.",
     )
+    parser.add_argument(
+        "--webhook-url",
+        type=str,
+        default=None,
+        help="Optional HTTPS webhook URL notified when PSI exceeds threshold.",
+    )
     args = parser.parse_args(list(argv) if argv is not None else None)
-    report = run_drift_check(settings=settings, threshold=float(args.threshold))
+    report = run_drift_check(
+        settings=settings,
+        threshold=float(args.threshold),
+        webhook_url=str(args.webhook_url) if args.webhook_url else None,
+    )
     return 0 if bool(report["passed"]) else 1
 
 

@@ -1,4 +1,4 @@
-.PHONY: install dev-data data rag-index train eval drift serve dashboard test lint format typecheck check clean all
+.PHONY: install dev-data data rag-index train eval live-eval shadow-eval drift serve dashboard test lint format typecheck check clean all
 
 PYTHON := .venv/bin/python
 UV := uv
@@ -22,6 +22,12 @@ eval:
 	$(PYTHON) -m orderpulse.evaluation.model_eval
 	$(PYTHON) -m orderpulse.evaluation.rag_eval
 	$(PYTHON) -m orderpulse.evaluation.agent_eval
+
+live-eval:
+	$(PYTHON) -m orderpulse.evaluation.live_eval
+
+shadow-eval:
+	$(PYTHON) -m orderpulse.models.shadow --challenger "$${CHALLENGER:-v1}"
 
 drift:
 	$(PYTHON) -m orderpulse.evaluation.drift

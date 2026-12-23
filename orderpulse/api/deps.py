@@ -39,6 +39,7 @@ class AppContainer:
     store: OrderStore
     llm_client: LLMClient
     agent: ResolutionAgentGraph
+    shadow_predictor: OrderPulsePredictor | None = None
 
 
 def _probe_ollama_model(base_url: str, configured_model: str) -> str | None:
@@ -165,6 +166,27 @@ def create_app_container(
         note_embedding_lookup=note_cache,
         text_encoder=embedder._model,
     )
+    shadow_predictor: OrderPulsePredictor | None = None
+    shadow_version = cfg.shadow_model_version.strip()
+    if shadow_version and shadow_version != bundle.version:
+        try:
+            shadow_bundle = registry.load(shadow_version)
+            shadow_predictor = OrderPulsePredictor(
+                bundle=shadow_bundle,
+                note_embedding_lookup=note_cache,
+                text_encoder=embedder._model,
+            )
+            _logger.info(
+                "shadow_model_loaded",
+                champion=bundle.version,
+                challenger=shadow_bundle.version,
+            )
+        except Exception as exc:
+            _logger.warning(
+                "shadow_model_load_failed",
+                challenger=shadow_version,
+                error=str(exc),
+            )
 
     retriever = HybridRetriever(
         index_dir=index_dir,
@@ -221,6 +243,7 @@ def create_app_container(
         store=store,
         llm_client=llm_client,
         agent=agent,
+        shadow_predictor=shadow_predictor,
     )
 
 

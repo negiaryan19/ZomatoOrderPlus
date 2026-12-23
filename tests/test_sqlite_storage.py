@@ -294,3 +294,37 @@ def test_operator_credit_above_500_shared_replay_and_legacy_jsonl_import(
     store_reload = OrderStore(features_df=df, storage=repo_reload)
     assert store_reload.get_order_credit_total("O-HIGH") == 1200
     repo_reload.close()
+
+
+def test_sqlite_edge_paths_and_corrupt_ledger_tolerance(tmp_path: Path) -> None:
+    """Cover empty legacy import, missing table read fallback, corrupt JSON skip, and closed-DB rollback."""
+    import sqlite3
+
+    db_path = tmp_path / "edge.db"
+    # Empty SQLite file with no credit_ledger table returns [] cleanly
+    empty_conn = sqlite3.connect(str(db_path))
+    empty_conn.close()
+    assert read_recent_sqlite_ledger(db_path) == []
+
+    repo = SQLiteLedgerRepository(db_path)
+    assert repo.import_legacy_entries_once("empty-src", []) == 0
+    assert repo.get_committed_entry("nonexistent") is None
+    assert repo.append_ledger_entry({"ledger_id": "L-OK", "order_id": "O-1", "credit_inr": 10})
+    # Inject a corrupt payload row to verify read_recent_sqlite_ledger skips it gracefully
+    with repo._lock:
+        repo._conn.execute(
+            "INSERT INTO credit_ledger (ledger_id, operation_id, order_id, credit_inr, ts, payload_json) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            ("L-BAD", "op-bad", "O-1", 0, "2026-06-15T00:00:00Z", "{bad-json"),
+        )
+    recent = read_recent_sqlite_ledger(db_path, limit=10)
+    assert len(recent) == 1 and recent[0]["ledger_id"] == "L-OK"
+
+    # Non-serializable default=str still succeeds; triggering DB constraint error rolls back cleanly
+    with repo._lock:
+        repo._conn.execute("DROP TABLE escalations")
+    with pytest.raises(sqlite3.OperationalError):
+        repo.create_escalation({"escalation_ticket_id": "ESC-ERR", "order_id": "O-1"})
+    with pytest.raises(sqlite3.OperationalError):
+        repo.resolve_escalation("ESC-ERR", "REJECT", 0, "ops-1", "note")
+    repo.close()

@@ -49,6 +49,17 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_drift = sub.add_parser("drift", help="Check train vs. test PSI feature drift.")
     p_drift.add_argument("--threshold", type=float, default=0.2)
+    p_drift.add_argument("--webhook-url", type=str, default=None)
+
+    p_shadow = sub.add_parser(
+        "shadow-eval", help="Compare champion vs. challenger models on the test split."
+    )
+    p_shadow.add_argument("--champion", type=str, default=None)
+    p_shadow.add_argument("--challenger", type=str, required=True)
+    p_shadow.add_argument("--max-mae-regression", type=float, default=0.0)
+    p_shadow.add_argument("--max-ece-regression", type=float, default=0.005)
+    p_shadow.add_argument("--max-stormy-mae-regression", type=float, default=0.10)
+    p_shadow.add_argument("--max-pr-auc-regression", type=float, default=0.01)
 
     p_load = sub.add_parser("load-test", help="Benchmark live OrderPulse API throughput.")
     p_load.add_argument("--base-url", default="http://127.0.0.1:8000")
@@ -154,7 +165,25 @@ def main(argv: Sequence[str] | None = None, settings: Settings | None = None) ->
     if args.command == "drift":
         from orderpulse.evaluation.drift import run_drift_check
 
-        report = run_drift_check(settings=cfg, threshold=float(args.threshold))
+        report = run_drift_check(
+            settings=cfg,
+            threshold=float(args.threshold),
+            webhook_url=str(args.webhook_url) if args.webhook_url else None,
+        )
+        return 0 if bool(report["passed"]) else 1
+
+    if args.command == "shadow-eval":
+        from orderpulse.models.shadow import compare_champion_vs_challenger
+
+        report = compare_champion_vs_challenger(
+            challenger_version=str(args.challenger),
+            champion_version=str(args.champion) if args.champion else None,
+            settings=cfg,
+            max_mae_regression=float(args.max_mae_regression),
+            max_ece_regression=float(args.max_ece_regression),
+            max_stormy_mae_regression=float(args.max_stormy_mae_regression),
+            max_pr_auc_regression=float(args.max_pr_auc_regression),
+        )
         return 0 if bool(report["passed"]) else 1
 
     if args.command == "load-test":
