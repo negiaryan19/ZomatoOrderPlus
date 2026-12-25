@@ -264,7 +264,7 @@ class ResolutionAgentGraph:
                     "step_count": steps,
                 }
             except (TimeoutError, ValueError, Exception) as exc:
-                last_err = str(exc)
+                last_err = str(exc) or type(exc).__name__
                 if attempt == 0 and (deadline - time.monotonic()) > 0.15:
                     messages.append(
                         Message(

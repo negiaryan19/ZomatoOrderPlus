@@ -1469,7 +1469,7 @@ async def test_fallback_preserves_system_clauses_without_spurious_flags(tmp_path
             response_model: object = None,
         ) -> LLMResponse:
             _ = (messages, tools, response_model)
-            raise TimeoutError("simulated timeout")
+            raise TimeoutError()
 
         async def stream(self, messages: list[Message]):  # type: ignore[no-untyped-def]
             _ = messages
@@ -1540,6 +1540,7 @@ async def test_fallback_preserves_system_clauses_without_spurious_flags(tmp_path
         message="Please check the status of my order.",
     )
     assert state["fallback_used"] is True
+    assert state["error"] == "TimeoutError"
     assert state["decision"]["action"] == "ESCALATE"
     assert state["decision"]["policy_clauses"] == ["OPS-FB-1.3"]
     assert state["guardrail_flags"] == ["deterministic_fallback"]
