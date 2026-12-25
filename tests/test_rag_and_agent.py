@@ -1386,3 +1386,161 @@ def test_rag_chunker_and_retriever_edge_cases(
             embedder=embedder,
             embedding_model_name="fake-model",
         )
+
+
+@pytest.mark.asyncio
+async def test_fallback_preserves_system_clauses_without_spurious_flags(tmp_path: Path) -> None:
+    """Verify deterministic_fallback clauses stay intact without false-positive stripping flags."""
+    retrieved = [
+        PolicyChunk(
+            clause_id="CX-REF-2.3",
+            section="delay",
+            text="Delay compensation up to ₹150.",
+            max_credit_inr=150.0,
+            score=0.9,
+        )
+    ]
+    known = {"CX-REF-2.3", "OPS-FB-1.3", "OPS-FB-1.2", "FRAUD-3.1"}
+    fb_dec = ResolutionDecision(
+        action="ESCALATE",
+        credit_inr=0,
+        policy_clauses=["OPS-FB-1.3"],
+        customer_message="I have forwarded your order details to our support team.",
+        language="en",
+        reasoning_summary="Deterministic fallback conservative escalation.",
+    )
+
+    # Trusted fallback output keeps OPS-FB-1.3 with zero spurious flags
+    kept, fb_flags = apply_guardrails(
+        decision=fb_dec,
+        order_value_inr=450.0,
+        is_gold_member=False,
+        refund_count_30d=0.0,
+        clauses=retrieved,
+        known_clause_ids=known,
+        customer_message="Where is my order?",
+        allow_deterministic_clauses=True,
+    )
+    assert kept.policy_clauses == ["OPS-FB-1.3"]
+    assert fb_flags == []
+
+    # Untrusted LLM output (default False) still strips unretrieved OPS-FB-1.3
+    stripped, llm_flags = apply_guardrails(
+        decision=fb_dec,
+        order_value_inr=450.0,
+        is_gold_member=False,
+        refund_count_30d=0.0,
+        clauses=retrieved,
+        known_clause_ids=known,
+        customer_message="Where is my order?",
+    )
+    assert stripped.policy_clauses == ["CX-REF-2.3"]
+    assert "unretrieved_clause_stripped" in llm_flags
+    assert "unverified_clause_replaced" in llm_flags
+
+    # Even with allow_deterministic_clauses=True, non-credit system clause cannot authorize credit
+    bad_credit = ResolutionDecision(
+        action="ISSUE_CREDIT",
+        credit_inr=50,
+        policy_clauses=["OPS-FB-1.3"],
+        customer_message="We have credited ₹50 to your wallet for this delay.",
+        language="en",
+        reasoning_summary="Should still escalate.",
+    )
+    esc_dec, esc_flags = apply_guardrails(
+        decision=bad_credit,
+        order_value_inr=450.0,
+        is_gold_member=False,
+        refund_count_30d=0.0,
+        clauses=retrieved,
+        known_clause_ids=known,
+        customer_message="Order late",
+        allow_deterministic_clauses=True,
+    )
+    assert esc_dec.action == "ESCALATE" and esc_dec.credit_inr == 0
+    assert "unverified_credit_clause_escalation" in esc_flags
+
+    # End-to-end ResolutionAgentGraph timeout fallback produces clean ['deterministic_fallback'] flag
+    class _TimeoutLLM:
+        async def complete(
+            self,
+            messages: list[Message],
+            tools: list[ToolSpec],
+            response_model: object = None,
+        ) -> LLMResponse:
+            _ = (messages, tools, response_model)
+            raise TimeoutError()
+
+        async def stream(self, messages: list[Message]):  # type: ignore[no-untyped-def]
+            _ = messages
+            if False:
+                yield ""
+
+    from orderpulse.rag.index import build_policy_index
+
+    embedder = _FakeEmbedder()
+    idx_dir = tmp_path / "idx_fb"
+    build_policy_index(
+        policies_dir=_POLICIES_DIR,
+        index_dir=idx_dir,
+        embedder=embedder,  # type: ignore[arg-type]
+        embedding_model_name="fake-model",
+    )
+    retriever = HybridRetriever(
+        index_dir=idx_dir,
+        policies_dir=_POLICIES_DIR,
+        embedder=embedder,  # type: ignore[arg-type]
+        embedding_model_name="fake-model",
+        use_reranker=False,
+    )
+    df = pd.DataFrame(
+        [
+            {
+                "order_id": "ZMT-BLR-20260615-000901",
+                "customer_id": "CUS-00000901",
+                "order_placed_at": pd.Timestamp("2026-06-15T12:00:00+05:30"),
+                "distance_km": 3.0,
+                "city": "Bengaluru",
+                "city_type": "Metropolitan",
+                "weather": "Sunny",
+                "traffic_density": "Low",
+                "order_value_inr": 450.0,
+                "promised_eta_min": 30,
+                "actual_delivery_min": 32,
+                "delay_min": 2,
+            }
+        ]
+    )
+
+    class _LowRiskPredictor:
+        async def predict(self, order: OrderFeatures) -> RiskPrediction:
+            return RiskPrediction(
+                order_id=order.order_id,
+                predicted_delay_min=2.0,
+                sla_breach_probability=0.10,
+                risk_band="LOW",
+                top_drivers=["weather=Sunny"],
+                model_version="orderpulse-net-v1",
+                latency_ms=1.0,
+            )
+
+    store = OrderStore(features_df=df, ledger_path=tmp_path / "ledger.jsonl")
+    toolkit = AgentToolkit(predictor=_LowRiskPredictor(), retriever=retriever, store=store)
+    graph = ResolutionAgentGraph(
+        toolkit=toolkit,
+        llm_client=_TimeoutLLM(),  # type: ignore[arg-type]
+        injection_guard=InjectionGuard(embedder=embedder),  # type: ignore[arg-type]
+        known_clause_ids=retriever.known_clause_ids,
+        audit_log_path=tmp_path / "audit.jsonl",
+    )
+    state = await graph.resolve(
+        order_id="ZMT-BLR-20260615-000901",
+        customer_id="CUS-00000901",
+        channel="chat",
+        message="Please check the status of my order.",
+    )
+    assert state["fallback_used"] is True
+    assert state["error"] == "TimeoutError"
+    assert state["decision"]["action"] == "ESCALATE"
+    assert state["decision"]["policy_clauses"] == ["OPS-FB-1.3"]
+    assert state["guardrail_flags"] == ["deterministic_fallback"]

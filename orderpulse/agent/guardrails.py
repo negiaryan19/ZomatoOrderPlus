@@ -277,6 +277,23 @@ def compute_clamped_credit(
     return clamped, flags
 
 
+_DETERMINISTIC_SYSTEM_CLAUSES: frozenset[str] = frozenset(
+    {
+        "ESC-1.1",
+        "ESC-1.2",
+        "ESC-1.3",
+        "FRAUD-3.1",
+        "OPS-FB-1.2",
+        "OPS-FB-1.3",
+        "CX-MIS-3.3",
+        "CX-SPL-2.3",
+        "CX-PRO-1.1",
+        "CX-DEL-1.4",
+        "CX-REF-2.1",
+    }
+)
+
+
 def apply_guardrails(
     decision: ResolutionDecision,
     order_value_inr: float,
@@ -289,6 +306,7 @@ def apply_guardrails(
     in_transit: bool = False,
     prior_order_credit_inr: int = 0,
     confirmed_delivered: bool = True,
+    allow_deterministic_clauses: bool = False,
 ) -> tuple[ResolutionDecision, list[str]]:
     """Apply deterministic refund ceiling, repeat-abuse escalation, and output grounding guards.
 
@@ -304,6 +322,10 @@ def apply_guardrails(
         in_transit: Whether the order is still in transit.
         prior_order_credit_inr: Credit already disbursed to this order in ledger.
         confirmed_delivered: Whether order lifecycle confirms completed delivery.
+        allow_deterministic_clauses: When ``True`` (trusted ``deterministic_fallback`` output only),
+            permit authoritative system SOP clauses in addition to retrieved clauses without
+            raising false-positive unretrieved-clause flags. Credit authorization still requires
+            a retrieved credit-bearing clause.
 
     Returns:
         Tuple of ``(guarded_decision, guardrail_flags)``.
@@ -311,7 +333,12 @@ def apply_guardrails(
     flags: list[str] = []
     retrieved_clause_ids = {c.clause_id for c in clauses}
     allowed_llm_clauses = retrieved_clause_ids & known_clause_ids
-    valid_clauses = [c for c in decision.policy_clauses if c in allowed_llm_clauses]
+    allowed_decision_clauses = (
+        allowed_llm_clauses | (_DETERMINISTIC_SYSTEM_CLAUSES & known_clause_ids)
+        if allow_deterministic_clauses
+        else allowed_llm_clauses
+    )
+    valid_clauses = [c for c in decision.policy_clauses if c in allowed_decision_clauses]
     if len(valid_clauses) < len(decision.policy_clauses):
         flags.append("unretrieved_clause_stripped")
 

@@ -264,7 +264,7 @@ class ResolutionAgentGraph:
                     "step_count": steps,
                 }
             except (TimeoutError, ValueError, Exception) as exc:
-                last_err = str(exc)
+                last_err = str(exc) or type(exc).__name__
                 if attempt == 0 and (deadline - time.monotonic()) > 0.15:
                     messages.append(
                         Message(
@@ -342,6 +342,7 @@ class ResolutionAgentGraph:
             in_transit=bool(timeline.get("in_transit", False)),
             prior_order_credit_inr=prior_credit,
             confirmed_delivered=bool(timeline.get("confirmed_delivered", True)),
+            allow_deterministic_clauses=bool(state.get("fallback_used", False)),
         )
         all_flags = list(dict.fromkeys([*state.get("guardrail_flags", []), *new_flags]))
         return {
