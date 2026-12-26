@@ -104,6 +104,28 @@ _WRONG_ORDER_RE = re.compile(
     r"\b(?:wrong\s+order|galat\s+order|someone\s+else(?:'s)?)\b",
     re.IGNORECASE,
 )
+_FROZEN_ITEM_RE = re.compile(r"\b(?:ice\s*cream|kulfi|frozen|melted|pighal)\b", re.IGNORECASE)
+_DELIVERY_FEE_RE = re.compile(
+    r"\b(?:delivery\s+fee|delivery\s+charge|free\s+delivery|fee\s+waiver)\b",
+    re.IGNORECASE,
+)
+
+_CREDIT_GRANT_CLAUSES = frozenset(
+    {
+        "CX-REF-2.3",
+        "CX-COLD-1.1",
+        "CX-COLD-1.2",
+        "CX-COLD-1.3",
+        "CX-COLD-1.4",
+        "CX-SPL-2.1",
+        "CX-SPL-2.2",
+        "GOLD-1.2",
+        "CX-MIS-3.1",
+        "CX-MIS-3.2",
+        "CX-MIS-3.4",
+        "OPS-FB-1.2",
+    }
+)
 
 
 def has_cold_or_spill_issue(message: str) -> bool:
@@ -239,37 +261,77 @@ def compute_clamped_credit(
     clauses: list[PolicyChunk],
     cited_clause_ids: Sequence[str] | None = None,
     delay_min: int | None = None,
+    customer_message: str = "",
+    refund_count_30d: float = 0.0,
+    sla_breach_probability: float | None = None,
 ) -> tuple[int, list[str]]:
-    """Compute deterministic refund ceiling ``min(llm, clause_cap, 0.5*order_value, tier_cap)``."""
+    """Validate clause eligibility and compute the deterministic autonomous credit ceiling."""
     flags: list[str] = []
     tier_cap = 250 if is_gold_member else 150
     order_cap = max(0, int(0.5 * order_value_inr))
-
     cited_set = set(cited_clause_ids) if cited_clause_ids else set()
-    capped_chunks = [c for c in clauses if c.max_credit_inr is not None]
-    retrieved_ids = {c.clause_id for c in capped_chunks}
-    effective_caps: list[int] = []
-    for chunk in capped_chunks:
-        if chunk.max_credit_inr is None:
-            continue
-        if (
-            chunk.clause_id == "CX-COLD-1.3"
-            and chunk.clause_id not in cited_set
-            and delay_min is not None
-            and delay_min > 10
-        ):
-            continue
-        overriding_gold = _GOLD_BASE_OVERRIDES.get(chunk.clause_id)
-        if is_gold_member and overriding_gold and (retrieved_ids & overriding_gold):
-            continue
-        effective_caps.append(int(chunk.max_credit_inr))
+    retrieved_by_id = {c.clause_id: c for c in clauses}
+    eligible_caps: list[int] = []
+    msg = customer_message.lower()
+    has_cold = has_cold_or_spill_issue(customer_message) and bool(
+        re.search(r"\b(?:cold|thanda|thandi|melted|pighal)\b", msg)
+    )
+    has_spill = bool(re.search(r"\b(?:spill|spilled|leak|leaked|gir|bikhar)\w*\b", msg))
+    has_missing = has_missing_item_issue(customer_message)
+    has_frozen = bool(_FROZEN_ITEM_RE.search(customer_message))
+    has_fee_issue = bool(_DELIVERY_FEE_RE.search(customer_message))
+    standard_delay_ok = delay_min is not None and delay_min > 15
+    gold_delay_ok = is_gold_member and delay_min is not None and delay_min > 10
 
-    if not effective_caps and capped_chunks:
-        effective_caps = [
-            int(c.max_credit_inr) for c in capped_chunks if c.max_credit_inr is not None
-        ]
-    clause_cap = min(effective_caps) if effective_caps else tier_cap
+    def _add_cap(clause_id: str, *, eligible: bool, rate: float | None = None) -> None:
+        if clause_id not in cited_set or clause_id not in retrieved_by_id or not eligible:
+            return
+        raw_cap = retrieved_by_id[clause_id].max_credit_inr
+        absolute_cap = int(raw_cap) if raw_cap is not None else tier_cap
+        if rate is not None:
+            absolute_cap = min(absolute_cap, max(0, int(rate * order_value_inr)))
+        eligible_caps.append(absolute_cap)
 
+    delay_cap_id = "GOLD-1.4" if is_gold_member and "GOLD-1.4" in cited_set else None
+    delay_absolute_cap = 250 if delay_cap_id else 150
+    if (
+        "CX-REF-2.3" in cited_set
+        and "CX-REF-2.3" in retrieved_by_id
+        and (standard_delay_ok or gold_delay_ok)
+    ):
+        eligible_caps.append(min(delay_absolute_cap, max(0, int(0.20 * order_value_inr))))
+    _add_cap(
+        "OPS-FB-1.2",
+        eligible=(
+            (standard_delay_ok or gold_delay_ok)
+            and sla_breach_probability is not None
+            and sla_breach_probability >= 0.60
+            and refund_count_30d <= 4.0
+            and order_value_inr <= 2500.0
+        ),
+        rate=0.20,
+    )
+    _add_cap("CX-COLD-1.1", eligible=has_cold and standard_delay_ok, rate=0.25)
+    _add_cap("CX-COLD-1.2", eligible=has_cold and gold_delay_ok)
+    _add_cap(
+        "CX-COLD-1.3",
+        eligible=has_cold and delay_min is not None and delay_min <= 0 and refund_count_30d < 1.0,
+    )
+    _add_cap("CX-COLD-1.4", eligible=has_frozen and standard_delay_ok, rate=0.40)
+    _add_cap("CX-SPL-2.1", eligible=has_spill, rate=0.30)
+    _add_cap(
+        "CX-SPL-2.2",
+        eligible=is_gold_member and has_spill and delay_min is not None and delay_min > 0,
+    )
+    _add_cap("GOLD-1.2", eligible=is_gold_member and (has_fee_issue or gold_delay_ok))
+    _add_cap("CX-MIS-3.1", eligible=has_missing)
+    _add_cap("CX-MIS-3.2", eligible=is_gold_member and has_missing)
+    _add_cap("CX-MIS-3.4", eligible=has_missing)
+
+    cited_grant_ids = cited_set & _CREDIT_GRANT_CLAUSES
+    if cited_grant_ids and not eligible_caps:
+        flags.append("credit_ineligible_by_policy")
+    clause_cap = min(eligible_caps) if eligible_caps else 0
     max_allowed = min(clause_cap, order_cap, tier_cap)
     clamped = max(0, min(proposed_credit, max_allowed))
     if clamped < proposed_credit:
@@ -307,6 +369,7 @@ def apply_guardrails(
     prior_order_credit_inr: int = 0,
     confirmed_delivered: bool = True,
     allow_deterministic_clauses: bool = False,
+    sla_breach_probability: float | None = None,
 ) -> tuple[ResolutionDecision, list[str]]:
     """Apply deterministic refund ceiling, repeat-abuse escalation, and output grounding guards.
 
@@ -326,6 +389,7 @@ def apply_guardrails(
             permit authoritative system SOP clauses in addition to retrieved clauses without
             raising false-positive unretrieved-clause flags. Credit authorization still requires
             a retrieved credit-bearing clause.
+        sla_breach_probability: Calibrated risk used by the deterministic fallback policy.
 
     Returns:
         Tuple of ``(guarded_decision, guardrail_flags)``.
@@ -342,13 +406,7 @@ def apply_guardrails(
     if len(valid_clauses) < len(decision.policy_clauses):
         flags.append("unretrieved_clause_stripped")
 
-    credit_supporting_ids = {
-        c.clause_id
-        for c in clauses
-        if c.clause_id in allowed_llm_clauses
-        and c.max_credit_inr is not None
-        and c.max_credit_inr > 0
-    }
+    credit_supporting_ids = allowed_llm_clauses & (_CREDIT_GRANT_CLAUSES | _GOLD_ELEVATED_CLAUSES)
     if not valid_clauses and decision.action != "ISSUE_CREDIT":
         valid_clauses = [c.clause_id for c in clauses if c.clause_id in allowed_llm_clauses][
             :1
@@ -568,6 +626,9 @@ def apply_guardrails(
         clauses=clauses,
         cited_clause_ids=valid_clauses,
         delay_min=delay_min,
+        customer_message=customer_message,
+        refund_count_30d=refund_count_30d,
+        sla_breach_probability=sla_breach_probability,
     )
     flags.extend(clamp_flags)
     synced_msg = _sync_message_credit(decision.customer_message, clamped, decision.language, flags)

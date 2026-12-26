@@ -178,10 +178,23 @@ class OrderStore:
             for rec in latest_pings.to_dict(orient="records"):
                 self.last_ping_by_id[str(rec["order_id"])] = {str(k): v for k, v in rec.items()}
 
-        self.gold_customers: set[str] = set()
-        if tickets_df is not None and not tickets_df.empty and "is_gold_member" in tickets_df:
-            gold_rows = tickets_df.loc[tickets_df["is_gold_member"].astype(bool), "customer_id"]
-            self.gold_customers = set(gold_rows.astype(str))
+        self.gold_by_order_id: dict[str, bool] = {}
+        if (
+            tickets_df is not None
+            and not tickets_df.empty
+            and {"order_id", "is_gold_member"}.issubset(tickets_df.columns)
+        ):
+            membership_rows = tickets_df.dropna(subset=["order_id"]).drop_duplicates(
+                subset=["order_id"], keep="last"
+            )
+            self.gold_by_order_id = {
+                str(order_id): bool(is_gold)
+                for order_id, is_gold in zip(
+                    membership_rows["order_id"],
+                    membership_rows["is_gold_member"],
+                    strict=True,
+                )
+            }
 
         self.ledger_path = ledger_path
         self.storage = storage
@@ -372,10 +385,17 @@ class OrderStore:
             and (status_upper == "DELIVERED" or delivered_at_present or has_recorded_deliv_min)
         )
 
+        raw_gold = rec.get("is_gold_member")
+        is_gold_at_order = (
+            self.gold_by_order_id.get(order_id, False)
+            if raw_gold is None or bool(pd.isna(raw_gold))
+            else bool(raw_gold)
+        )
+
         return OrderTimeline(
             order_id=order_id,
             customer_id=cust_id,
-            is_gold_member=cust_id in self.gold_customers,
+            is_gold_member=is_gold_at_order,
             order_value_inr=to_float(rec.get("order_value_inr"), 380.0),
             refund_count_30d=to_float(rec.get("refund_count_30d"), 0.0),
             promised_eta_min=to_int(rec.get("promised_eta_min"), 30),

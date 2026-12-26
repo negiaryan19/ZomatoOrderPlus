@@ -120,12 +120,20 @@ class ResolutionAgentGraph:
             self.toolkit.predict_order_risk(order_id),
             self.toolkit.get_order_timeline(order_id),
         )
+        tool_calls = list(state.get("tool_calls", []))
+        tool_calls.extend(
+            [
+                {"name": "predict_order_risk", "arguments": {"order_id": order_id}},
+                {"name": "get_order_timeline", "arguments": {"order_id": order_id}},
+            ]
+        )
         return {
             "risk_prediction": risk.model_dump(),
             "timeline": timeline.model_dump(),
             "is_gold_member": timeline.is_gold_member,
             "order_value_inr": timeline.order_value_inr,
             "refund_count_30d": timeline.refund_count_30d,
+            "tool_calls": tool_calls,
             "step_count": int(state.get("step_count", 0)) + 1,
         }
 
@@ -161,8 +169,16 @@ class ResolutionAgentGraph:
         except Exception as exc:
             _logger.warning("policy_retrieval_error_fallback", error=str(exc))
             chunks = []
+        tool_calls = list(state.get("tool_calls", []))
+        tool_calls.append(
+            {
+                "name": "search_zomato_policy_rag",
+                "arguments": {"query": query, "k": 5, "section": None, "is_gold": is_gold},
+            }
+        )
         return {
             "retrieved_clauses": [c.model_dump() for c in chunks],
+            "tool_calls": tool_calls,
             "step_count": int(state.get("step_count", 0)) + 1,
         }
 
@@ -343,6 +359,9 @@ class ResolutionAgentGraph:
             prior_order_credit_inr=prior_credit,
             confirmed_delivered=bool(timeline.get("confirmed_delivered", True)),
             allow_deterministic_clauses=bool(state.get("fallback_used", False)),
+            sla_breach_probability=to_float(
+                state.get("risk_prediction", {}).get("sla_breach_probability"), 0.0
+            ),
         )
         all_flags = list(dict.fromkeys([*state.get("guardrail_flags", []), *new_flags]))
         return {
@@ -368,6 +387,18 @@ class ResolutionAgentGraph:
             operation_id=op_id,
             expected_customer_id=customer_id,
         )
+        tool_calls = list(state.get("tool_calls", []))
+        tool_calls.append(
+            {
+                "name": "execute_resolution_action",
+                "arguments": {
+                    "order_id": state["order_id"],
+                    "action": dec.action,
+                    "credit_inr": dec.credit_inr,
+                    "clause_ids": dec.policy_clauses,
+                },
+            }
+        )
         flags = list(state.get("guardrail_flags", []))
         try:
             await asyncio.to_thread(
@@ -382,6 +413,7 @@ class ResolutionAgentGraph:
                     "final_credit_inr": res.final_credit_inr,
                     "policy_clauses": dec.policy_clauses,
                     "guardrail_flags": flags,
+                    "tool_calls": tool_calls,
                     "fallback_used": state.get("fallback_used", False),
                     "model_version": state.get("risk_prediction", {}).get("model_version", ""),
                 },
@@ -398,6 +430,7 @@ class ResolutionAgentGraph:
         return {
             "action_result": res.model_dump(),
             "guardrail_flags": flags,
+            "tool_calls": tool_calls,
             "step_count": int(state.get("step_count", 0)) + 1,
         }
 
@@ -433,6 +466,7 @@ class ResolutionAgentGraph:
                 "decision": dict(cast(dict[str, object], committed_op["decision"])),
                 "action_result": dict(cast(dict[str, object], committed_op["action_result"])),
                 "guardrail_flags": ["idempotent_operation_replayed"],
+                "tool_calls": [],
                 "injection_blocked": False,
                 "fallback_used": False,
             }
@@ -448,6 +482,7 @@ class ResolutionAgentGraph:
             "step_count": 0,
             "max_steps": self.max_steps,
             "guardrail_flags": [],
+            "tool_calls": [],
             "injection_blocked": False,
             "fallback_used": False,
         }

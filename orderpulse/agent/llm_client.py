@@ -333,10 +333,26 @@ class DeterministicOfflineLLMClient:
                 proposed = min(max(30, round(order_value * pct)), max_allowed)
                 gold_elevated = {"GOLD-1.3", "GOLD-1.4", "CX-COLD-1.2", "CX-SPL-2.2", "CX-MIS-3.2"}
                 gold_cites = [c for c in clause_ids if c in gold_elevated]
-                if is_gold and gold_cites:
-                    cites = [gold_cites[0], *[c for c in clause_ids if c != gold_cites[0]][:1]]
+                if missing_item:
+                    grant_candidates = ["CX-MIS-3.2" if is_gold else "CX-MIS-3.1", "CX-MIS-3.4"]
+                elif any(term in low_msg for term in ("spill", "leak", "gir", "bikhar")):
+                    grant_candidates = ["CX-SPL-2.2" if is_gold else "CX-SPL-2.1"]
+                elif any(term in low_msg for term in ("ice cream", "kulfi", "frozen", "melt")):
+                    grant_candidates = ["CX-COLD-1.4"]
+                elif cold_or_spill:
+                    grant_candidates = [
+                        "CX-COLD-1.2"
+                        if is_gold and effective_delay > 10.0
+                        else ("CX-COLD-1.1" if effective_delay > 15.0 else "CX-COLD-1.3")
+                    ]
                 else:
-                    cites = clause_ids[:2]
+                    grant_candidates = ["CX-REF-2.3"]
+                grant_cites = [c for c in grant_candidates if c in clause_ids]
+                cites = grant_cites[:1]
+                if is_gold:
+                    cites.extend(c for c in gold_cites if c not in cites and c != "GOLD-1.3")
+                cites.extend(c for c in clause_ids if c not in cites)
+                cites = cites[:2]
                 decision = {
                     "action": "ISSUE_CREDIT",
                     "credit_inr": proposed,

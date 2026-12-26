@@ -28,6 +28,7 @@ class AgentState(TypedDict, total=False):
     fallback_used: bool
     step_count: int
     max_steps: int
+    tool_calls: list[dict[str, object]]
 
     # Final output structures
     decision: dict[str, object]
