@@ -1,0 +1,17 @@
+{
+  "vocab_sizes": {
+    "restaurant_id": 364,
+    "zone_id": 51,
+    "rider_id": 1171,
+    "city": 14,
+    "city_type": 4,
+    "weather": 7,
+    "traffic_density": 5,
+    "vehicle_type": 4
+  },
+  "dense_dim": 32,
+  "text_dim": 384,
+  "text_proj_dim": 32,
+  "use_text": true,
+  "use_entity_embeddings": true
+}

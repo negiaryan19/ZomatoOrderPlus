@@ -1,6 +1,7 @@
 """Typed raw data loaders, cleaning routines, and chunked ping generators."""
 
 import datetime
+import hashlib
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -133,7 +134,7 @@ def _assign_nearest_city(lats: np.ndarray, lons: np.ndarray) -> pd.Categorical:
     return pd.Categorical(assigned, categories=city_names)
 
 
-def _repair_india_coordinates(df: pd.DataFrame) -> pd.DataFrame:
+def _repair_india_coordinates(df: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, int]]:
     """Repair negative coordinates inside the India bounding box and drop invalid points."""
     coord_cols = [
         "Restaurant_latitude",
@@ -142,8 +143,10 @@ def _repair_india_coordinates(df: pd.DataFrame) -> pd.DataFrame:
         "Delivery_location_longitude",
     ]
     out = df.copy()
+    neg_repaired = 0
     for col in coord_cols:
         vals = pd.to_numeric(out[col], errors="coerce").astype(np.float32)
+        neg_repaired += int((vals < 0).sum())
         out[col] = np.abs(vals)
 
     valid_mask = (
@@ -155,7 +158,25 @@ def _repair_india_coordinates(df: pd.DataFrame) -> pd.DataFrame:
     dropped = int((~valid_mask).sum())
     if dropped > 0:
         _logger.info("dropped_invalid_coordinates", count=dropped)
-    return out.loc[valid_mask].copy()
+    return out.loc[valid_mask].copy(), {
+        "negative_coords_repaired": neg_repaired,
+        "dropped_invalid_coords": dropped,
+    }
+
+
+def _parse_order_datetime(date_series: pd.Series, time_series: pd.Series) -> pd.Series:
+    """Parse ``dd-mm-YYYY HH:MM:SS`` fast with ``format='mixed'`` fallback for edge rows."""
+    combined = date_series.astype("string") + " " + time_series.astype("string")
+    parsed = pd.to_datetime(combined, format="%d-%m-%Y %H:%M:%S", errors="coerce")
+    fallback_mask = parsed.isna() & date_series.notna() & time_series.notna()
+    if bool(fallback_mask.any()):
+        parsed.loc[fallback_mask] = pd.to_datetime(
+            combined.loc[fallback_mask],
+            format="mixed",
+            dayfirst=True,
+            errors="coerce",
+        )
+    return parsed
 
 
 def _clean_string_nulls(df: pd.DataFrame) -> pd.DataFrame:
@@ -170,15 +191,23 @@ def _clean_string_nulls(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def load_raw_orders(path: Path) -> pd.DataFrame:
-    """Load and clean the raw Kaggle food-delivery CSV into typed columns.
+def _compute_file_sha256(path: Path) -> str:
+    """Compute hex SHA-256 digest of a raw input file in 1 MiB chunks."""
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        while chunk := fh.read(1_048_576):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def load_raw_orders_with_profile(path: Path) -> tuple[pd.DataFrame, dict[str, object]]:
+    """Load, validate, and clean ``orders_base.csv`` while capturing provenance metrics.
 
     Args:
         path: Filesystem path to ``orders_base.csv``.
 
     Returns:
-        Cleaned raw orders DataFrame with parsed timestamps, repaired coordinates,
-        normalized categories, and ``Asia/Kolkata`` localization.
+        Tuple of ``(cleaned_orders_df, raw_profile_dict)``.
 
     Raises:
         FileNotFoundError: If ``path`` does not exist.
@@ -189,29 +218,37 @@ def load_raw_orders(path: Path) -> pd.DataFrame:
             "Download 'gauravmalik26/food-delivery-dataset' and save to data/raw/orders_base.csv."
         )
 
+    sha256 = _compute_file_sha256(path)
+    file_bytes = int(path.stat().st_size)
     raw = pd.read_csv(path, dtype=RAW_ORDER_DTYPES, na_values=["NaN", "NaN ", "nan", "NA", ""])
     before_bytes = int(raw.memory_usage(deep=True).sum())
+    raw_rows = len(raw)
 
     cleaned = _clean_string_nulls(raw)
-    cleaned = _repair_india_coordinates(cleaned)
+    weather_raw_norm = (
+        cleaned["Weatherconditions"]
+        .astype("string")
+        .str.replace(r"^conditions\s+", "", regex=True)
+        .str.strip()
+        .replace({"NaN": pd.NA, "nan": pd.NA, "None": pd.NA, "": pd.NA})
+    )
+    cleaned["Weatherconditions"] = weather_raw_norm
+    raw_null_counts = {str(col): int(cleaned[col].isna().sum()) for col in cleaned.columns}
+
+    cleaned, coord_stats = _repair_india_coordinates(cleaned)
 
     # Parse Order_Date + Time_Orderd and Time_Order_picked with Asia/Kolkata timezone
-    placed_str = (
-        cleaned["Order_Date"].astype("string") + " " + cleaned["Time_Orderd"].astype("string")
-    )
-    picked_str = (
-        cleaned["Order_Date"].astype("string") + " " + cleaned["Time_Order_picked"].astype("string")
-    )
-
-    placed_naive = pd.to_datetime(placed_str, format="mixed", dayfirst=True, errors="coerce")
-    picked_naive = pd.to_datetime(picked_str, format="mixed", dayfirst=True, errors="coerce")
+    placed_naive = _parse_order_datetime(cleaned["Order_Date"], cleaned["Time_Orderd"])
+    picked_naive = _parse_order_datetime(cleaned["Order_Date"], cleaned["Time_Order_picked"])
     valid_ts = placed_naive.notna() & picked_naive.notna()
+    dropped_invalid_ts = int((~valid_ts).sum())
     cleaned = cleaned.loc[valid_ts].copy()
     placed_naive = placed_naive.loc[valid_ts]
     picked_naive = picked_naive.loc[valid_ts]
 
     # Midnight roll-over fix: picked up next morning (e.g. order 23:52, picked 00:05)
     rollover_mask = picked_naive < placed_naive
+    midnight_rollovers = int(rollover_mask.sum())
     picked_naive = picked_naive.where(~rollover_mask, picked_naive + datetime.timedelta(days=1))
 
     order_placed_at = placed_naive.dt.tz_localize(
@@ -221,16 +258,37 @@ def load_raw_orders(path: Path) -> pd.DataFrame:
         "Asia/Kolkata", nonexistent="shift_forward", ambiguous="NaT"
     )
     tz_valid = order_placed_at.notna() & picked_up_at.notna()
+    dropped_tz_ambiguous = int((~tz_valid).sum())
     cleaned = cleaned.loc[tz_valid].copy()
     cleaned["order_placed_at"] = order_placed_at.loc[tz_valid]
     cleaned["picked_up_at"] = picked_up_at.loc[tz_valid]
+
+    # Record nulls remaining on valid timestamp/coordinate rows prior to default imputation
+    post_filter_nulls = {
+        "rider_age": int(
+            pd.to_numeric(cleaned["Delivery_person_Age"], errors="coerce").isna().sum()
+        ),
+        "rider_rating": int(
+            pd.to_numeric(cleaned["Delivery_person_Ratings"], errors="coerce").isna().sum()
+        ),
+        "weather": int(cleaned["Weatherconditions"].isna().sum()),
+        "traffic_density": int(cleaned["Road_traffic_density"].isna().sum()),
+        "city_type": int(cleaned["City"].isna().sum()),
+        "vehicle_type": int(cleaned["Type_of_vehicle"].isna().sum()),
+        "multiple_deliveries": int(
+            pd.to_numeric(cleaned["multiple_deliveries"], errors="coerce").isna().sum()
+        ),
+        "festival": int(cleaned["Festival"].isna().sum()),
+        "vehicle_condition": int(cleaned["Vehicle_condition"].isna().sum()),
+        "order_type": int(cleaned["Type_of_order"].isna().sum()),
+    }
 
     # Clean weather, traffic, city_type, vehicle_type, festival, multiple_deliveries, time taken
     weather_clean = (
         cleaned["Weatherconditions"]
         .astype("string")
-        .str.replace(r"^conditions\s+", "", regex=True)
         .str.strip()
+        .replace({"NaN": pd.NA, "nan": pd.NA, "None": pd.NA, "": pd.NA})
         .fillna("Sunny")
     )
     traffic_clean = cleaned["Road_traffic_density"].astype("string").str.strip().fillna("Medium")
@@ -246,6 +304,10 @@ def load_raw_orders(path: Path) -> pd.DataFrame:
     city_type_clean = city_type_clean.where(city_type_clean.isin(CITY_TYPE_CATEGORIES), "Urban")
 
     vehicle_clean = cleaned["Type_of_vehicle"].astype("string").str.strip().fillna("motorcycle")
+    vehicle_cond = (
+        pd.to_numeric(cleaned["Vehicle_condition"], errors="coerce").clip(0, 3).astype("Int8")
+    )
+    order_type_clean = cleaned["Type_of_order"].astype("string").str.strip().fillna("unknown")
     festival_clean = (
         cleaned["Festival"].astype("string").str.strip().str.lower().eq("yes").fillna(False)
     )
@@ -262,6 +324,7 @@ def load_raw_orders(path: Path) -> pd.DataFrame:
         .str.strip()
     )
     actual_num = pd.to_numeric(actual_min, errors="coerce")
+    dropped_invalid_target = int(actual_num.isna().sum())
     cleaned = cleaned.loc[actual_num.notna()].copy()
     actual_num = actual_num.loc[cleaned.index].clip(1, 180).astype(np.int16)
 
@@ -296,6 +359,8 @@ def load_raw_orders(path: Path) -> pd.DataFrame:
                 categories=TRAFFIC_CATEGORIES,
                 ordered=True,
             ),
+            "vehicle_condition": vehicle_cond.loc[cleaned.index],
+            "order_type": order_type_clean.loc[cleaned.index].astype("category"),
             "vehicle_type": vehicle_clean.loc[cleaned.index].astype("category"),
             "multiple_deliveries": mult_deliv.loc[cleaned.index],
             "is_festival": festival_clean.loc[cleaned.index].astype(bool),
@@ -304,13 +369,62 @@ def load_raw_orders(path: Path) -> pd.DataFrame:
     ).reset_index(drop=True)
 
     after_bytes = int(out.memory_usage(deep=True).sum())
+    local_dates = out["order_placed_at"].dt.tz_convert("Asia/Kolkata").dt.date
+    profile: dict[str, object] = {
+        "raw_file": str(path.name),
+        "sha256": sha256,
+        "file_bytes": file_bytes,
+        "raw_rows": raw_rows,
+        "raw_columns": [str(c) for c in raw.columns],
+        "cleaned_rows": len(out),
+        "dropped_invalid_coords": coord_stats["dropped_invalid_coords"],
+        "negative_coords_repaired": coord_stats["negative_coords_repaired"],
+        "dropped_invalid_ts": dropped_invalid_ts,
+        "dropped_tz_ambiguous": dropped_tz_ambiguous,
+        "dropped_invalid_target": dropped_invalid_target,
+        "midnight_rollovers": midnight_rollovers,
+        "raw_null_counts": raw_null_counts,
+        "post_filter_null_counts": post_filter_nulls,
+        "unique_dates": int(local_dates.nunique()) if len(out) else 0,
+        "date_min": str(local_dates.min()) if len(out) else "",
+        "date_max": str(local_dates.max()) if len(out) else "",
+        "actual_delivery_min_stats": {
+            "mean": round(float(out["actual_delivery_min"].mean()), 4) if len(out) else 0.0,
+            "std": round(float(out["actual_delivery_min"].std()), 4) if len(out) > 1 else 0.0,
+            "min": int(out["actual_delivery_min"].min()) if len(out) else 0,
+            "p25": float(out["actual_delivery_min"].quantile(0.25)) if len(out) else 0.0,
+            "median": float(out["actual_delivery_min"].median()) if len(out) else 0.0,
+            "p75": float(out["actual_delivery_min"].quantile(0.75)) if len(out) else 0.0,
+            "max": int(out["actual_delivery_min"].max()) if len(out) else 0,
+        },
+        "raw_memory_mb": round(before_bytes / 1_048_576, 2),
+        "clean_memory_mb": round(after_bytes / 1_048_576, 2),
+    }
     _logger.info(
         "loaded_raw_orders",
         rows=len(out),
-        raw_memory_mb=round(before_bytes / 1_048_576, 2),
-        clean_memory_mb=round(after_bytes / 1_048_576, 2),
+        raw_memory_mb=profile["raw_memory_mb"],
+        clean_memory_mb=profile["clean_memory_mb"],
+        midnight_rollovers=midnight_rollovers,
     )
-    return out
+    return out, profile
+
+
+def load_raw_orders(path: Path) -> pd.DataFrame:
+    """Load and clean the raw Kaggle food-delivery CSV into typed columns.
+
+    Args:
+        path: Filesystem path to ``orders_base.csv``.
+
+    Returns:
+        Cleaned raw orders DataFrame with parsed timestamps, repaired coordinates,
+        normalized categories, and ``Asia/Kolkata`` localization.
+
+    Raises:
+        FileNotFoundError: If ``path`` does not exist.
+    """
+    cleaned, _ = load_raw_orders_with_profile(path)
+    return cleaned
 
 
 def iter_ping_chunks(path: Path, chunksize: int = 50_000) -> Iterator[pd.DataFrame]:

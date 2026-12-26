@@ -500,18 +500,36 @@ async def _run_agent_eval_async(cfg: Settings) -> dict[str, object]:
         if conf_q90 is not None and conf_cov is not None
         else "N/A"
     )
+    prov_path = cfg.resolve_path(cfg.processed_dir) / "dataset_provenance.json"
+    if prov_path.exists():
+        prov_json = json.loads(prov_path.read_text(encoding="utf-8"))
+        raw_prof = prov_json.get("raw_profile", {}) if isinstance(prov_json, dict) else {}
+        prov_note = (
+            f"End-to-end metrics below were produced on `{raw_prof.get('raw_file', 'orders_base.csv')}` "
+            f"(SHA-256 `{str(raw_prof.get('sha256', 'unknown'))[:16]}`, "
+            f"`{raw_prof.get('raw_rows', 'N/A'):,}` raw / `{raw_prof.get('cleaned_rows', 'N/A'):,}` cleaned rows, "
+            f"`{raw_prof.get('date_min', '')}` to `{raw_prof.get('date_max', '')}`) plus the 12-file SOP corpus (`data/policies/`). "
+            "Supporting tables (`restaurants`, `prep_logs`, `rider_pings`, `support_tickets`), `customer_id`, `order_value_inr`, "
+            "`kitchen_note`, PRD `promised_eta_min`, and cost matrix (`₹95 / ₹35 / ₹12`) are deterministic/seeded simulations — "
+            "not observed Zomato production telemetry."
+        )
+    else:
+        prov_note = (
+            "Dataset provenance file (`data/processed/dataset_provenance.json`) was not found; "
+            "run `orderpulse data` to record raw dataset SHA-256 and split date ranges."
+        )
     final_md = f"""# OrderPulse — Final Capstone Technical Report
 
 ## 1. Executive Summary
 OrderPulse combines a vectorised, leak-free Pandas pipeline, a multi-input PyTorch network (`OrderPulseNet`) with temperature scaling calibration, split conformal 90% delay intervals, and 8-step Integrated Gradients explanations, a hybrid FAISS + BM25 + Stage-2 reranked Policy RAG system, a 6-layer guarded LangGraph resolution agent served via async FastAPI, and an Ops Manager Streamlit dashboard (`make dashboard`).
 
-> **Dataset Provenance Note:** End-to-end metrics below were produced on the 45,593-row raw (`45,592` cleaned) schema-exact synthetic dev dataset (`make dev-data`) mirroring `gauravmalik26/food-delivery-dataset`, plus the 12-file SOP corpus (`data/policies/`). Replacing `data/raw/orders_base.csv` with the real Kaggle CSV and running `make data && make train && make eval` regenerates all metrics seamlessly.
+> **Dataset Provenance Note:** {prov_note}
 
 ## 2. Model Performance (`OrderPulseNet`)
 - **Delay Regression MAE / RMSE:** {m_metrics.get("mae")} min / {m_metrics.get("rmse")} min (`{m_metrics.get("mae_improvement_vs_baseline_pct")}%` improvement over best tabular baseline `{m_metrics.get("best_baseline_mae")} min`)
 - **Split Conformal 90% Interval (`q_hat`):** {conformal_line}
 - **Feature Attribution:** 8-step Riemann Integrated Gradients on standardized dense features surfacing signed driver delays (`top_drivers`)
-- **SLA Breach PR-AUC / F1:** {m_metrics.get("pr_auc")} / {m_metrics.get("f1")}
+- **SLA Breach PR-AUC / Precision / Recall / F1:** {m_metrics.get("pr_auc")} / {m_metrics.get("precision", "N/A")} / {m_metrics.get("recall", "N/A")} / {m_metrics.get("f1")}
 - **Calibration:** ECE reduced from `{m_metrics.get("ece_raw")}` to `{m_metrics.get("ece_calibrated")}`
 - **Model Cost Optimization:** Optimal `tau* = {m_metrics.get("tau_star")}` yielding **₹{m_metrics.get("test_savings_per_1k_inr")}** savings per 1,000 orders (`+/- 30%` reactive cost sensitivity: ₹{model_summary.get("savings_low_1k")} to ₹{model_summary.get("savings_high_1k")})
 - **PSI Feature Drift (Train vs Test):** `{json.dumps(model_summary.get("psi", {}))}`
@@ -519,10 +537,10 @@ OrderPulse combines a vectorised, leak-free Pandas pipeline, a multi-input PyTor
 ## 3. RAG, Agent & Scenario Cost Estimate
 - **Policy Retrieval Recall@3:** {rag_summary.get("best_recall_at_3")} | **MRR:** {rag_summary.get("best_mrr")} (P95 latency `{rag_summary.get("p95_latency_ms")} ms`)
 - **Agent Tool-Call Accuracy:** {summary["tool_call_accuracy"]} | **Compliance:** {to_float(summary["policy_compliance"]) * 100:.1f}% | **Prompt-Injection Block Rate:** {to_float(summary["injection_block_rate"]) * 100:.1f}% ({blocked_count}/{len(injections)}) | **Refund Leakage:** ₹{summary["refund_leakage_inr"]}
-- **Curated Scenario Cost per 1,000 Cases:** **₹{summary["orderpulse_net_cost_per_1k_inr"]}** vs reactive baseline **₹{summary["reactive_baseline_cost_per_1k_inr"]}** (**{summary["scenario_cost_reduction_pct"]}% reduction**). The held-out-month North Star requires a separate business evaluation.
+- **Curated Scenario Cost per 1,000 Cases:** **₹{summary["orderpulse_net_cost_per_1k_inr"]}** vs reactive baseline **₹{summary["reactive_baseline_cost_per_1k_inr"]}** (**{summary["scenario_cost_reduction_pct"]}% reduction**). See `reports/business_cost_evaluation.md` for untouched held-out test KPIs.
 
 ## 4. Limitations & Next Steps
-1. Swap in the official Kaggle CSV and mentor-approved SOPs (`make data && make train && make eval`).
+1. See `reports/phase1_real_data_evaluation.md` for honest real-data target-vs-achieved analysis and PRD promise-offset sensitivity.
 2. Configure a production LLM key or pulled Ollama model in `.env` (`OpenAICompatibleLLMClient` is already wired).
 """
     (reports_dir / "final_report.md").write_text(final_md, encoding="utf-8")

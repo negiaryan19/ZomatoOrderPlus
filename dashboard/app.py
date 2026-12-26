@@ -17,6 +17,7 @@ from orderpulse.config import get_settings
 from orderpulse.evaluation.ops_snapshot import (
     compute_zone_risk_summary,
     load_eval_reports,
+    load_experiments_table,
     parse_sse_resolution_events,
     pick_sample_delayed_order,
     read_recent_jsonl,
@@ -116,11 +117,49 @@ def main() -> None:
             st.sidebar.warning(f"API unreachable ({exc}); offline parquet views still work.")
 
     reports = load_eval_reports(reports_dir)
+    exp_df = load_experiments_table(reports_dir)
     sample_order_id, sample_customer_id = _load_sample_order(processed_dir)
     agent_rep = reports.get("agent_eval", {})
     model_rep = reports.get("model_eval", {})
     rag_rep = reports.get("rag_eval", {})
+    biz_rep = reports.get("business_cost_eval", {})
     m_metrics = model_rep.get("metrics", {}) if isinstance(model_rep.get("metrics"), dict) else {}
+    prov_meta = (
+        model_rep.get("dataset_provenance", {})
+        if isinstance(model_rep.get("dataset_provenance"), dict)
+        else {}
+    )
+    splits_meta = (
+        prov_meta.get("splits", {})
+        if isinstance(prov_meta.get("splits"), dict)
+        else (m_metrics.get("splits", {}) if isinstance(m_metrics.get("splits"), dict) else {})
+    )
+    cost_sim = (
+        biz_rep.get("cost_simulation", {})
+        if isinstance(biz_rep.get("cost_simulation"), dict)
+        else {}
+    )
+    active_model_ver = str(
+        model_rep.get("model_version")
+        or m_metrics.get("model_version")
+        or biz_rep.get("model_version")
+        or "N/A"
+    )
+    raw_file = str(prov_meta.get("raw_file") or "orders_base.csv")
+    sha_short = str(prov_meta.get("sha256") or "N/A")[:12]
+    tr_sp = splits_meta.get("train", {}) if isinstance(splits_meta.get("train"), dict) else {}
+    va_sp = splits_meta.get("val", {}) if isinstance(splits_meta.get("val"), dict) else {}
+    te_sp = splits_meta.get("test", {}) if isinstance(splits_meta.get("test"), dict) else {}
+    if tr_sp and va_sp and te_sp:
+        st.info(
+            f"**Dataset Provenance:** `{raw_file}` (SHA-256 `{sha_short}`) · "
+            f"**Model:** `{active_model_ver}` · "
+            f"Train `{tr_sp.get('date_min')}..{tr_sp.get('date_max')}` (`{tr_sp.get('rows', 'N/A')}`) · "
+            f"Val `{va_sp.get('date_min')}..{va_sp.get('date_max')}` (`{va_sp.get('rows', 'N/A')}`) · "
+            f"Test `{te_sp.get('date_min')}..{te_sp.get('date_max')}` (`{te_sp.get('rows', 'N/A')}`). "
+            "Supporting tables (`restaurants`, `prep_logs`, `rider_pings`, `support_tickets`), "
+            "costs (`₹95/₹35/₹12`), and CSAT are simulated assumptions — not observed Zomato production data."
+        )
 
     k1, k2, k3, k4 = st.columns(4)
     k1.metric("Delay MAE", f"{m_metrics.get('mae', 'N/A')} min")
@@ -130,6 +169,20 @@ def main() -> None:
     k4.metric(
         "Scenario Cost Reduction",
         f"{agent_rep.get('scenario_cost_reduction_pct', 'N/A')}%",
+    )
+
+    m_col1, m_col2, m_col3, m_col4 = st.columns(4)
+    m_col1.metric("PR-AUC / F1", f"{m_metrics.get('pr_auc', 'N/A')} / {m_metrics.get('f1', 'N/A')}")
+    m_col2.metric(
+        "Precision / Recall",
+        f"{m_metrics.get('precision', 'N/A')} / {m_metrics.get('recall', 'N/A')}",
+    )
+    m_col3.metric("Calibrated ECE", f"{m_metrics.get('ece_calibrated', 'N/A')}")
+    biz_sav = cost_sim.get("savings_pct")
+    m_col4.metric(
+        "Held-Out Sim Savings",
+        f"{biz_sav}%" if biz_sav is not None else "N/A",
+        help="Simulated PRD cost reduction on untouched test split (₹95/₹35/₹12).",
     )
 
     tab_map, tab_risk, tab_agent, tab_escalations, tab_ledger = st.tabs(
@@ -423,6 +476,91 @@ def main() -> None:
                     st.info("Run `make live-eval` to generate `reports/live_eval.json`.")
 
         fig_dir = reports_dir / "figures"
+        if m_metrics or not exp_df.empty or cost_sim:
+            st.subheader("Phase 1 Real-Data Evaluation & Target vs Achieved")
+            mae_val = m_metrics.get("mae")
+            pr_val = m_metrics.get("pr_auc")
+            ece_val = m_metrics.get("ece_calibrated")
+            imp_val = m_metrics.get("mae_improvement_vs_baseline_pct")
+            comp_val = agent_rep.get("policy_compliance")
+            t_rows = [
+                {
+                    "Metric": "Delay MAE (min)",
+                    "Target": "<= 4.0",
+                    "Achieved": mae_val if mae_val is not None else "N/A",
+                },
+                {
+                    "Metric": "SLA Breach PR-AUC",
+                    "Target": ">= 0.70",
+                    "Achieved": pr_val if pr_val is not None else "N/A",
+                },
+                {
+                    "Metric": "Calibrated ECE",
+                    "Target": "<= 0.05",
+                    "Achieved": ece_val if ece_val is not None else "N/A",
+                },
+                {
+                    "Metric": "MAE Gain vs Best Baseline (%)",
+                    "Target": ">= 8.0%",
+                    "Achieved": f"{imp_val}%" if imp_val is not None else "N/A",
+                },
+                {
+                    "Metric": "Held-Out Simulated Cost Reduction (%)",
+                    "Target": ">= 20.0%",
+                    "Achieved": f"{biz_sav}%" if biz_sav is not None else "N/A",
+                },
+                {
+                    "Metric": "Agent Policy Compliance",
+                    "Target": "100%",
+                    "Achieved": (
+                        f"{float(comp_val) * 100:.1f}%"
+                        if isinstance(comp_val, int | float) and not isinstance(comp_val, bool)
+                        else "N/A"
+                    ),
+                },
+                {
+                    "Metric": "Refund Leakage (INR)",
+                    "Target": "₹0",
+                    "Achieved": f"₹{leakage_val}" if leakage_val is not None else "N/A",
+                },
+            ]
+            st.dataframe(pd.DataFrame(t_rows), width="stretch")
+
+            if splits_meta:
+                st.caption("Chronological Split Summary (Zero Calendar-Date Overlap)")
+                split_rows = [
+                    {"split": name, **vals}
+                    for name, vals in splits_meta.items()
+                    if isinstance(vals, dict)
+                ]
+                if split_rows:
+                    st.dataframe(pd.DataFrame(split_rows), width="stretch")
+
+            if not exp_df.empty:
+                st.caption("Baseline Comparison & Ablations (`reports/week2_experiments.csv`)")
+                st.dataframe(exp_df, width="stretch")
+
+            if cost_sim:
+                st.caption(
+                    "Simulated Held-Out Business Cost Evaluation (PRD ₹95/₹35/₹12 — NOT observed Zomato savings)"
+                )
+                b1, b2, b3 = st.columns(3)
+                b1.metric(
+                    "Reactive Baseline / 1k",
+                    f"₹{cost_sim.get('reactive_baseline_cost_per_1k_inr', 'N/A')}",
+                )
+                b2.metric(
+                    "OrderPulse Cost / 1k",
+                    f"₹{cost_sim.get('orderpulse_cost_per_1k_inr', 'N/A')}",
+                )
+                b3.metric(
+                    "Proactive / False Notif Rate",
+                    f"{cost_sim.get('proactive_notification_rate', 'N/A')} / {cost_sim.get('false_notification_rate', 'N/A')}",
+                )
+                sens = cost_sim.get("sensitivity")
+                if isinstance(sens, list) and sens:
+                    st.dataframe(pd.DataFrame(sens), width="stretch")
+
         if fig_dir.exists():
             imgs = sorted(fig_dir.glob("*.png"))
             if imgs:

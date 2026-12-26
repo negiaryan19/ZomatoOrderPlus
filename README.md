@@ -25,26 +25,28 @@ make serve                   # or make dashboard · CLI: orderpulse --help
 3. **Policy RAG & Agent Layer (`orderpulse/rag`, `orderpulse/agent`)**: FAISS `IndexFlatIP` + `BM25Okapi` hybrid retriever with **Hinglish/domain stage-2 reranking**, LangGraph state machine, 4 Pydantic-validated tools, 6-layer guardrails, zero-key **local Ollama auto-discovery**, and deterministic offline fallback.
 4. **Serving, Dashboard & Ops (`orderpulse/api`, `dashboard/`, `orderpulse/evaluation`)**: Async FastAPI (`/v1/risk/score`, `/v1/risk/score/batch`, `/v1/policy/search`, `/v1/agent/resolve`, `/v1/agent/resolve/stream`, `/v1/escalations`, `/v1/escalations/{id}/resolve`, `/v1/health`, `/metrics`), WAL-mode **SQLite ledger & Human-in-the-Loop escalation queue**, Bearer token + `X-Customer-Id` ownership enforcement, Streamlit Ops Manager dashboard (`make dashboard` with live SSE streaming & Escalation Queue tab), unified `orderpulse` CLI, PSI drift checks, Docker, GitHub Actions CI, Locust + asyncio load testing.
 
-## Results Summary
+## Results Summary (Phase 1 — Real Kaggle Data, Model `v2`)
 
-> Metrics below were measured on the 45,593-row raw (`45,592` cleaned) schema-exact synthetic dev dataset (`make dev-data`) and 12-file SOP corpus (`data/policies/`). Drop the Kaggle CSV into `data/raw/orders_base.csv` and re-run `make data rag-index train eval` to evaluate on real Kaggle orders.
+> **Provenance Disclosure:** Model training and primary evaluation below use the **real Kaggle Indian food-delivery dataset** (`data/raw/orders_base.csv`, SHA-256 `d293b6fc7157aef3`, `45,593` raw / `40,353` cleaned rows, `2022-02-11` to `2022-04-06`; untouched chronological test split `2022-03-31`..`2022-04-06`, `n=6,621`, `73` PRD breaches = `1.103%`). Supporting tables (`restaurants`, `prep_logs`, `rider_pings`, `support_tickets`), `customer_id`, `order_value_inr`, `kitchen_note`, PRD `promised_eta_min`, simulated unit costs (`₹95 / ₹35 / ₹12`), and CSAT are deterministic seed-42 simulations — **not observed Zomato production telemetry or savings.** Legacy synthetic `v1` remains unpromoted.
 
-| Metric | PRD Target | Measured |
+| Metric | Target | Measured (`v2`, Real Kaggle Test Split) |
 | :--- | :--- | :--- |
-| Delay Regression MAE / RMSE | `<= 4.0` / `<= 6.0 min` | **2.5643** / **5.0447 min** (`-23.58%` vs best baseline `3.3557`) |
-| Split Conformal 90% Delay Interval | `~90%` test coverage | **+/- 4.34 min** (`90.14%` empirical coverage) |
-| SLA Breach PR-AUC / F1 | `>= 0.70` / `>= 0.65` | **0.9478** / **0.8265** |
-| Calibrated ECE (`T, b` scaling) | `<= 0.05` | **0.0117** (`T = 1.2555`, `b = -0.3961`) |
-| Policy Retrieval Recall@3 / HitRate@3 (`alpha=0.5`) | `>= 0.90` HitRate@3 | **0.975** / **1.000** (`MRR = 0.900`, `P95 = 10.1 ms`) |
-| Agent Tool-Call Accuracy / Compliance | `>= 90%` / `100%` | **100%** (`120/120`) / **100.0%** (`₹0` leakage) |
-| Prompt-Injection Block Rate (40 attacks) | `100%` | **100.0%** (`40/40`) |
-| Curated Scenario Cost / 1k Cases | Diagnostic only | **53.51% lower** (`₹62,200.0` vs `₹133,800.0` reactive baseline) |
-| API Latency (`/v1/risk/score` batch=1, `/v1/agent/resolve` 50-user) | `< 40 ms` P95, `< 3.5 s` P95 | **1.72 ms** P95, **313.11 ms** P50 / **555.77 ms** P95 (`0` errors) |
-| Code Quality (`ruff`, `mypy --strict`, `pytest --cov`) | 0 errors, `>= 80%` | **0 errors** (`50` mypy files), **70/70 tests passed (`96.70%` coverage)** |
-| Live E2E Eval (`orderpulse eval --suite live`, 20 orders + 10 inj.) | `100%` blocked, `₹0` leakage | **100.0%** blocked, **₹0** leakage, **10.00%** guardrail clamp (`29.68 ms` P95, `DeterministicOfflineLLMClient`) |
-| PSI Drift Gate (`make drift`, threshold `0.2`) | `<= 0.2` per feature | **PASS** (`max_psi = 0.0039`) |
+| Delay Regression MAE / RMSE | `<= 4.0` / `<= 6.0 min` | **4.0491** / **5.1651 min** (`baseline_lightgbm`: `3.5651 min`, `-13.58%`; *MAE target missed by `0.049 min`*) |
+| Split Conformal 90% Delay Interval | `~90%` test coverage | **+/- 8.10 min** (`89.35%` empirical coverage) |
+| SLA Breach PR-AUC / Precision / Recall / F1 | `>= 0.70` / `F1 >= 0.65` | **0.4956** / **0.3038** / **0.6575** / **0.4156** (*secondary train-only linear promise diagnostic: `0.7011` PR-AUC*) |
+| Calibrated ECE (`T, b` scaling) | `<= 0.05` | **0.0024** (raw `0.0399`) |
+| Held-Out Simulated Cost Reduction (`₹95/₹35/₹12`) | `>= 20.0%` | **22.49%** (`₹811.81` vs `₹1,047.42` / 1k; `-30%`: `3.96%`, `+30%`: `32.48%`) |
+| Policy Retrieval Recall@3 / HitRate@3 (`alpha=0.5`) | `>= 0.90` | **0.975** / **1.000** (`MRR = 0.900`, `P95 = 52.9 ms`) |
+| Agent Tool-Call Accuracy / Compliance (120 dev cases) | `>= 90%` / `100%` | **100%** (`120/120`) / **100.0%** (`₹0` leakage) |
+| Prompt-Injection Block Rate (40 dev / 10 live) | `100%` | **100.0%** (`40/40` dev, `10/10` held-out live) |
+| Held-Out Agent Audit (`n=30`, dup-credit check) | `100%`, `₹0` | **100.0%**, **₹0** leakage, duplicate credit prevented |
+| API Latency (`/v1/risk/score` batch=1, 50 req) | `< 40 ms` P95 | **1.66 ms** P50 / **1.97 ms** P95 (`v2`, in-process ASGI) |
+| Live E2E Eval (`orderpulse eval --suite live`, 20 orders + 10 inj.) | `100%` blocked, `₹0` leakage | **100.0%** blocked, **₹0** leakage, **25.00%** guardrail clamp (`112.6 ms` P95, `DeterministicOfflineLLMClient`) |
+| PSI Drift Gate (`make drift`, threshold `0.2`) | `<= 0.2` per feature | **PASS** (`max_psi = 0.0269`) |
+| Code Quality (`ruff`, `mypy --strict`, `pytest --cov`) | 0 errors, `>= 80%` | **0 errors** (`64` formatted, `51` mypy files), **75/75 tests passed (`95.02%` coverage)** |
 
 ## Presentation & Demo Materials
 
+- [Phase 1 Audit](reports/phase1_audit.md) · [Phase 1 Real-Data Evaluation](reports/phase1_real_data_evaluation.md) · [Held-Out Business Cost Evaluation](reports/business_cost_evaluation.md)
 - [Final Technical Report](reports/final_report.md) · [Week 2 Model Ablations](reports/week2.md) · [Week 3 RAG & Agent](reports/week3.md) · [Live Eval Report](reports/live_eval.md) · [Load Test Report](reports/load_test.md)
 - [Capstone Slide Deck (12 Slides)](reports/presentation.md) · [5-Minute Live Demo Script](reports/demo_script.md)

@@ -1,5 +1,6 @@
 """End-to-end feature pipeline with fit/transform state, imputation, split, and memory tracking."""
 
+import json
 import pickle
 import time
 from dataclasses import dataclass, field
@@ -12,7 +13,10 @@ from sklearn.preprocessing import StandardScaler
 from orderpulse.config import Settings, get_settings
 from orderpulse.core.logging import configure_logging, get_logger
 from orderpulse.data.enrich import build_enriched_tables
-from orderpulse.data.loaders import load_raw_orders, optimize_dataframe_memory
+from orderpulse.data.loaders import (
+    load_raw_orders_with_profile,
+    optimize_dataframe_memory,
+)
 from orderpulse.data.validation import validate_supporting_tables
 from orderpulse.features.geo import haversine_km
 from orderpulse.features.rolling import compute_rolling_features
@@ -67,6 +71,377 @@ DENSE_FEATURE_COLS: tuple[str, ...] = (
 )
 
 _TRAFFIC_ORD_MAP: dict[str, float] = {"Low": 0.0, "Medium": 1.0, "High": 2.0, "Jam": 3.0}
+
+# Explicit prediction-time stage partition (checkout vs post-assignment live-order)
+CHECKOUT_CATEGORICAL_FEATURE_COLS: tuple[str, ...] = (
+    "restaurant_id",
+    "zone_id",
+    "city",
+    "city_type",
+    "weather",
+    "traffic_density",
+)
+
+LIVE_ORDER_CATEGORICAL_FEATURE_COLS: tuple[str, ...] = (
+    "rider_id",
+    "vehicle_type",
+)
+
+CHECKOUT_DENSE_FEATURE_COLS: tuple[str, ...] = (
+    "distance_km",
+    "promised_eta_min",
+    "order_value_inr",
+    "is_festival_int",
+    "avg_prep_time_min",
+    "kitchen_capacity",
+    "restaurant_rating",
+    "is_cloud_kitchen_int",
+    "hour_sin",
+    "hour_cos",
+    "day_of_week_sin",
+    "day_of_week_cos",
+    "is_weekend",
+    "is_breakfast",
+    "is_lunch",
+    "is_evening_snack",
+    "is_dinner",
+    "is_late_night",
+    "is_match_window",
+    "kitchen_load_30m",
+    "zone_density_60m",
+    "kitchen_utilization_ratio",
+    "refund_count_30d",
+    "traffic_ord",
+    "is_stormy_or_fog",
+    "storm_x_zone_density",
+    "distance_x_traffic",
+)
+
+LIVE_ORDER_DENSE_FEATURE_COLS: tuple[str, ...] = (
+    "multiple_deliveries",
+    "rider_age",
+    "rider_rating",
+    "rider_rolling_speed_kmph",
+    "batch_x_distance",
+)
+
+# Columns derived from actual delivery completion, post-acceptance timestamps, or post-order support
+FORBIDDEN_POST_OUTCOME_COLS: tuple[str, ...] = (
+    "actual_delivery_min",
+    "delay_min",
+    "sla_breach",
+    "picked_up_at",
+    "food_ready_at",
+    "accepted_at",
+    "refund_claimed",
+    "credit_inr",
+    "csat",
+    "resolution",
+    "intent",
+)
+
+FEATURE_PROVENANCE: dict[str, dict[str, str]] = {
+    "restaurant_id": {
+        "source": "derived_deterministic",
+        "stage": "checkout",
+        "note": "Rounded restaurant lat/lon hash bucketed per city (<=1,200 slots)",
+    },
+    "zone_id": {
+        "source": "derived_deterministic",
+        "stage": "checkout",
+        "note": "Per-city lat/lon grid cell (<=180 zones)",
+    },
+    "city": {
+        "source": "derived_deterministic",
+        "stage": "checkout",
+        "note": "Nearest Indian city center from Restaurant_latitude/longitude",
+    },
+    "city_type": {
+        "source": "kaggle_original",
+        "stage": "checkout",
+        "note": "Kaggle City ('Metropolitian' normalized to 'Metropolitan')",
+    },
+    "weather": {
+        "source": "kaggle_original",
+        "stage": "checkout",
+        "note": "Kaggle Weatherconditions ('conditions ' prefix stripped, 'NaN' normalized)",
+    },
+    "traffic_density": {
+        "source": "kaggle_original",
+        "stage": "checkout",
+        "note": "Kaggle Road_traffic_density",
+    },
+    "rider_id": {
+        "source": "kaggle_original",
+        "stage": "live_order",
+        "note": "Kaggle Delivery_person_ID (available upon rider assignment)",
+    },
+    "vehicle_type": {
+        "source": "kaggle_original",
+        "stage": "live_order",
+        "note": "Kaggle Type_of_vehicle (available upon rider assignment)",
+    },
+    "vehicle_condition": {
+        "source": "kaggle_original",
+        "stage": "metadata_only",
+        "note": "Preserved Kaggle Vehicle_condition (not fed into 32-dim model vector)",
+    },
+    "order_type": {
+        "source": "kaggle_original",
+        "stage": "metadata_only",
+        "note": "Preserved Kaggle Type_of_order (not fed into 32-dim model vector)",
+    },
+    "distance_km": {
+        "source": "derived_deterministic",
+        "stage": "checkout",
+        "note": "Haversine km from Kaggle restaurant and delivery coordinates",
+    },
+    "promised_eta_min": {
+        "source": "derived_deterministic",
+        "stage": "checkout",
+        "note": "PRD formula clip(round(8 + 2.6 * distance_km + city_base), 20, 55)",
+    },
+    "order_value_inr": {
+        "source": "synthetic_enrichment",
+        "stage": "checkout",
+        "note": "Seed-42 log-normal basket value conditioned on synthetic cuisine",
+    },
+    "multiple_deliveries": {
+        "source": "kaggle_original",
+        "stage": "live_order",
+        "note": "Kaggle multiple_deliveries (batch count on assigned rider)",
+    },
+    "is_festival_int": {
+        "source": "kaggle_original",
+        "stage": "checkout",
+        "note": "Binary flag derived from Kaggle Festival ('Yes' -> 1)",
+    },
+    "rider_age": {
+        "source": "kaggle_original",
+        "stage": "live_order",
+        "note": "Kaggle Delivery_person_Age",
+    },
+    "rider_rating": {
+        "source": "kaggle_original",
+        "stage": "live_order",
+        "note": "Kaggle Delivery_person_Ratings",
+    },
+    "avg_prep_time_min": {
+        "source": "synthetic_enrichment",
+        "stage": "checkout",
+        "note": "Seed-42 restaurants table synthetic average prep time",
+    },
+    "kitchen_capacity": {
+        "source": "synthetic_enrichment",
+        "stage": "checkout",
+        "note": "Seed-42 restaurants table synthetic capacity",
+    },
+    "restaurant_rating": {
+        "source": "synthetic_enrichment",
+        "stage": "checkout",
+        "note": "Seed-42 restaurants table synthetic rating",
+    },
+    "is_cloud_kitchen_int": {
+        "source": "synthetic_enrichment",
+        "stage": "checkout",
+        "note": "Seed-42 restaurants table synthetic cloud kitchen indicator",
+    },
+    "hour_sin": {
+        "source": "derived_deterministic",
+        "stage": "checkout",
+        "note": "Cyclical sine of Asia/Kolkata order_placed_at hour",
+    },
+    "hour_cos": {
+        "source": "derived_deterministic",
+        "stage": "checkout",
+        "note": "Cyclical cosine of Asia/Kolkata order_placed_at hour",
+    },
+    "day_of_week_sin": {
+        "source": "derived_deterministic",
+        "stage": "checkout",
+        "note": "Cyclical sine of Asia/Kolkata day of week",
+    },
+    "day_of_week_cos": {
+        "source": "derived_deterministic",
+        "stage": "checkout",
+        "note": "Cyclical cosine of Asia/Kolkata day of week",
+    },
+    "is_weekend": {
+        "source": "derived_deterministic",
+        "stage": "checkout",
+        "note": "Saturday/Sunday flag from order_placed_at",
+    },
+    "is_breakfast": {
+        "source": "derived_deterministic",
+        "stage": "checkout",
+        "note": "07:00-11:00 IST flag",
+    },
+    "is_lunch": {
+        "source": "derived_deterministic",
+        "stage": "checkout",
+        "note": "11:30-15:30 IST flag",
+    },
+    "is_evening_snack": {
+        "source": "derived_deterministic",
+        "stage": "checkout",
+        "note": "16:00-19:00 IST flag",
+    },
+    "is_dinner": {
+        "source": "derived_deterministic",
+        "stage": "checkout",
+        "note": "19:00-23:00 IST flag",
+    },
+    "is_late_night": {
+        "source": "derived_deterministic",
+        "stage": "checkout",
+        "note": "23:00-04:00 IST flag",
+    },
+    "is_match_window": {
+        "source": "derived_deterministic",
+        "stage": "checkout",
+        "note": "19:30-23:30 IST peak window flag",
+    },
+    "kitchen_load_30m": {
+        "source": "derived_deterministic",
+        "stage": "checkout",
+        "note": "Rolling 30-min prior restaurant order count (closed='left')",
+    },
+    "zone_density_60m": {
+        "source": "derived_deterministic",
+        "stage": "checkout",
+        "note": "Rolling 60-min prior zone order count (closed='left')",
+    },
+    "kitchen_utilization_ratio": {
+        "source": "synthetic_enrichment",
+        "stage": "checkout",
+        "note": "kitchen_load_30m / synthetic kitchen_capacity",
+    },
+    "rider_rolling_speed_kmph": {
+        "source": "synthetic_enrichment",
+        "stage": "live_order",
+        "note": "Backward merge_asof (allow_exact_matches=False) over synthetic rider_pings",
+    },
+    "refund_count_30d": {
+        "source": "synthetic_enrichment",
+        "stage": "checkout",
+        "note": "Backward merge_asof (allow_exact_matches=False) over synthetic support_tickets",
+    },
+    "traffic_ord": {
+        "source": "derived_deterministic",
+        "stage": "checkout",
+        "note": "Ordinal encoding Low=0..Jam=3 of Kaggle Road_traffic_density",
+    },
+    "is_stormy_or_fog": {
+        "source": "derived_deterministic",
+        "stage": "checkout",
+        "note": "Indicator for Kaggle weather in {'Stormy', 'Fog'}",
+    },
+    "storm_x_zone_density": {
+        "source": "derived_deterministic",
+        "stage": "checkout",
+        "note": "Interaction is_stormy_or_fog * zone_density_60m",
+    },
+    "distance_x_traffic": {
+        "source": "derived_deterministic",
+        "stage": "checkout",
+        "note": "Interaction distance_km * (traffic_ord + 1)",
+    },
+    "batch_x_distance": {
+        "source": "derived_deterministic",
+        "stage": "live_order",
+        "note": "Interaction multiple_deliveries * distance_km",
+    },
+    "kitchen_note": {
+        "source": "synthetic_enrichment",
+        "stage": "live_order",
+        "note": "Seed-42 English/Hinglish note conditioned on picked_up_at - accepted_at (post-acceptance)",
+    },
+    "actual_delivery_min": {
+        "source": "kaggle_original",
+        "stage": "target_only",
+        "note": "Original Kaggle Time_taken(min) label (never used as input feature)",
+    },
+    "delay_min": {
+        "source": "derived_deterministic",
+        "stage": "target_only",
+        "note": "actual_delivery_min - promised_eta_min (primary regression target)",
+    },
+    "sla_breach": {
+        "source": "derived_deterministic",
+        "stage": "target_only",
+        "note": "int(delay_min > 10) (primary classification target)",
+    },
+}
+
+
+def validate_no_feature_leakage(features: pd.DataFrame) -> None:
+    """Assert partition completeness, forbidden-column exclusion, and zero split date overlap."""
+    dense_checkout = set(CHECKOUT_DENSE_FEATURE_COLS)
+    dense_live = set(LIVE_ORDER_DENSE_FEATURE_COLS)
+    if dense_checkout & dense_live:
+        raise ValueError(f"Checkout/live dense overlap: {sorted(dense_checkout & dense_live)}")
+    if (dense_checkout | dense_live) != set(DENSE_FEATURE_COLS):
+        raise ValueError("Checkout + live dense feature partition must equal DENSE_FEATURE_COLS")
+
+    cat_checkout = set(CHECKOUT_CATEGORICAL_FEATURE_COLS)
+    cat_live = set(LIVE_ORDER_CATEGORICAL_FEATURE_COLS)
+    if cat_checkout & cat_live:
+        raise ValueError(f"Checkout/live categorical overlap: {sorted(cat_checkout & cat_live)}")
+    if (cat_checkout | cat_live) != set(CATEGORICAL_FEATURE_COLS):
+        raise ValueError(
+            "Checkout + live categorical partition must equal CATEGORICAL_FEATURE_COLS"
+        )
+
+    model_inputs = set(DENSE_FEATURE_COLS) | set(CATEGORICAL_FEATURE_COLS)
+    leaked = model_inputs & set(FORBIDDEN_POST_OUTCOME_COLS)
+    if leaked:
+        raise ValueError(f"Post-outcome leakage columns present in model inputs: {sorted(leaked)}")
+
+    if "split" in features.columns and "order_placed_at" in features.columns:
+        ts = features["order_placed_at"]
+        dates = ts.dt.tz_convert("Asia/Kolkata").dt.date if ts.dt.tz is not None else ts.dt.date
+        if dates.nunique() >= 3:
+            train_dates = set(dates[features["split"] == "train"])
+            val_dates = set(dates[features["split"] == "val"])
+            test_dates = set(dates[features["split"] == "test"])
+            if not (
+                train_dates.isdisjoint(val_dates)
+                and val_dates.isdisjoint(test_dates)
+                and train_dates.isdisjoint(test_dates)
+            ):
+                raise ValueError("Chronological split contains overlapping calendar dates.")
+            if not (max(train_dates) < min(val_dates) and max(val_dates) < min(test_dates)):
+                raise ValueError("Chronological split dates are not strictly ordered.")
+
+
+def _summarize_splits(features: pd.DataFrame) -> dict[str, dict[str, object]]:
+    """Compute per-split row counts, calendar date bounds, and target summaries."""
+    ts = features["order_placed_at"]
+    dates = ts.dt.tz_convert("Asia/Kolkata").dt.date if ts.dt.tz is not None else ts.dt.date
+    summary: dict[str, dict[str, object]] = {}
+    for split_name in ("train", "val", "test"):
+        mask = features["split"] == split_name
+        sub = features.loc[mask]
+        sub_dates = dates.loc[mask]
+        summary[split_name] = {
+            "rows": len(sub),
+            "share_pct": round((len(sub) / max(len(features), 1)) * 100.0, 2),
+            "date_min": str(sub_dates.min()) if len(sub) else "",
+            "date_max": str(sub_dates.max()) if len(sub) else "",
+            "unique_dates": int(sub_dates.nunique()) if len(sub) else 0,
+            "sla_breach_count": int(sub["sla_breach"].sum()) if len(sub) else 0,
+            "sla_breach_rate_pct": round(float(sub["sla_breach"].mean() * 100.0), 3)
+            if len(sub)
+            else 0.0,
+            "mean_actual_min": round(float(sub["actual_delivery_min"].mean()), 3)
+            if len(sub)
+            else 0.0,
+            "mean_promised_eta_min": round(float(sub["promised_eta_min"].mean()), 3)
+            if len(sub)
+            else 0.0,
+            "mean_delay_min": round(float(sub["delay_min"].mean()), 3) if len(sub) else 0.0,
+        }
+    return summary
 
 
 def build_feature_table(
@@ -339,28 +714,40 @@ def _write_week1_report(
     optimized_memory_mb: float,
     memory_reduction_pct: float,
     elapsed_seconds: float,
+    provenance: dict[str, object] | None = None,
 ) -> Path:
-    """Persist refreshed ``reports/week1.md`` summarizing memory reduction and anti-leakage checks."""
+    """Persist refreshed ``reports/week1.md`` summarizing provenance, memory reduction, and anti-leakage checks."""
     reports_dir.mkdir(parents=True, exist_ok=True)
+    raw_profile_obj = provenance.get("raw_profile") if isinstance(provenance, dict) else None
+    raw_info: dict[str, object] = raw_profile_obj if isinstance(raw_profile_obj, dict) else {}
+    sha_short = str(raw_info.get("sha256", "unknown"))[:16]
+    date_min = str(raw_info.get("date_min", "unknown"))
+    date_max = str(raw_info.get("date_max", "unknown"))
+    raw_rows = raw_info.get("raw_rows", rows)
+    rollovers = raw_info.get("midnight_rollovers", "N/A")
+    dropped_coords = raw_info.get("dropped_invalid_coords", "N/A")
     week1_md = f"""# Week 1 Report — Data Engineering, Enrichment, Feature Pipeline & Maths Foundations
 
-## 1. Data Quality Issues Identified & Fixed (`orderpulse/data/loaders.py`)
-1. **Trailing whitespace & literal `"NaN "` nulls:** Normalized all string columns with `.str.strip()` and converted `"NaN"`, `"nan"`, `"None"`, and empty strings to real `pd.NA` before numeric casting.
-2. **Source category spelling & prefixes:** Corrected `"Metropolitian"` -> `"Metropolitan"`, stripped `"conditions "` from weather labels, and stripped `"(min) "` from `Time_taken(min)`.
-3. **Midnight roll-over timestamps:** Combined `Order_Date` + `Time_Orderd` / `Time_Order_picked` in `Asia/Kolkata`, adding `pd.Timedelta(days=1)` wherever `picked_up_at < order_placed_at` (e.g., placed `23:52`, picked `00:05`).
-4. **Coordinate repair:** Applied `abs()` to negative coordinates falling inside the India bounding box (`lat in [6.0, 38.0]`, `lon in [68.0, 98.0]`) and dropped unrecoverable `(0.0, 0.0)` coordinates.
+## 1. Real Dataset Profile & Data Quality Fixes (`orderpulse/data/loaders.py`)
+- **Raw file:** `data/raw/{raw_info.get("raw_file", "orders_base.csv")}` (SHA-256 prefix `{sha_short}`, `{raw_rows:,}` raw rows, `{date_min}` to `{date_max}`).
+1. **Trailing whitespace & literal `"NaN "` / `"conditions NaN"` nulls:** Stripped `"conditions "` before normalizing `"NaN"`, `"nan"`, `"None"`, and empty strings to real `pd.NA`.
+2. **Source category spelling & prefixes:** Corrected `"Metropolitian"` -> `"Metropolitan"`, preserved original Kaggle `Vehicle_condition` (`vehicle_condition`) and `Type_of_order` (`order_type`), and stripped `"(min) "` from `Time_taken(min)`.
+3. **Midnight roll-over timestamps:** Fast `%d-%m-%Y %H:%M:%S` parsing (with `format="mixed"` fallback) in `Asia/Kolkata`, adding `pd.Timedelta(days=1)` across **{rollovers}** midnight rollovers where `picked_up_at < order_placed_at`.
+4. **Coordinate repair:** Applied `abs()` to negative coordinates falling inside the India bounding box (`lat in [6.0, 38.0]`, `lon in [68.0, 98.0]`) and dropped **{dropped_coords}** unrecoverable `(0.0, 0.0)` / out-of-bbox rows.
 5. **Typed schema enforcement (`orderpulse/data/validation.py`):** Pandera `DataFrameModel` schemas validate `orders`, `restaurants`, and `support_tickets`, plus foreign-key referential checks across `prep_logs` and `rider_pings`.
+- **Provenance boundary:** Supporting tables (`restaurants`, `prep_logs`, `rider_pings`, `support_tickets`), `customer_id`, `order_value_inr`, `kitchen_note`, and PRD `promised_eta_min` are deterministic/seeded (seed 42) — not observed Zomato production telemetry. See `data/processed/dataset_provenance.json`.
 
 ## 2. Memory Optimization & Vectorisation (`orderpulse/data/loaders.py`)
 - Replaced `object` string columns (excluding IDs and free-text columns) with `category`, downcast `float64 -> float32`, and downcast integer columns to `int8`/`int16`/`Int8`.
 - **No row-wise loops:** All cleaning, Haversine distance (`orderpulse/features/geo.py`), `rider_pings` trajectory interpolation (`orderpulse/data/enrich.py`), and rolling windows (`orderpulse/features/rolling.py`) use vectorised NumPy/Pandas operations (row iteration via `iterrows` and `itertuples` is explicitly banned and unit-tested against).
-- **Memory savings:** Observed **{memory_reduction_pct:.2f}% reduction** on the {rows:,}-row cleaned feature table ({tickets:,} support tickets; {breach_rate_pct:.2f}% SLA breach rate; `{naive_memory_mb:.2f} MB` naive `object`/`float64`/`int64` -> `{optimized_memory_mb:.2f} MB` optimized, completed in **{elapsed_seconds:.2f} s**; target `>= 60%` and `< 90 s`). *(Replace `data/raw/orders_base.csv` with the Kaggle CSV and run `make data` to refresh for real Kaggle rows.)*
+- **Memory savings:** Observed **{memory_reduction_pct:.2f}% reduction** on the {rows:,}-row cleaned feature table ({tickets:,} synthetic support tickets; {breach_rate_pct:.2f}% PRD SLA breach rate; `{naive_memory_mb:.2f} MB` naive `object`/`float64`/`int64` -> `{optimized_memory_mb:.2f} MB` optimized, completed in **{elapsed_seconds:.2f} s**; target `>= 60%` and `< 90 s`).
 
-## 3. Leakage Prevention Proof (`orderpulse/features/rolling.py`)
+## 3. Leakage Prevention Proof & Prediction-Time Partition (`orderpulse/features/rolling.py`, `pipeline.py`)
 - **Time-based rolling windows with `closed='left'`:** `kitchen_load_30m` and `zone_density_60m` compute counts strictly over `[t - window, t)`, excluding the current order and any future or same-timestamp orders.
 - **Backward `pd.merge_asof(..., allow_exact_matches=False)`:** Both `rider_rolling_speed_kmph` and `refund_count_30d` (computed as $C(u, t) - C(u, t - 30\\text{{d}})$) strictly exclude events at or after `order_placed_at`.
+- **Checkout vs Live-Order Separation:** 27 dense + 6 categorical checkout-time features (`CHECKOUT_*`) are strictly separated from 5 dense + 2 categorical live-order features (`LIVE_ORDER_*`) plus post-acceptance `kitchen_note`, and `validate_no_feature_leakage()` asserts zero overlap with `FORBIDDEN_POST_OUTCOME_COLS`.
 - **Chronological split (`time_based_split`):** Splits `train` (70%), `val` (15%), and `test` (15%) snapped to calendar date boundaries so there is zero date overlap across splits.
-- **Negative leakage test (`tests/test_data_and_features.py`):** Injects future orders and same-timestamp refund tickets after $t_1$ and asserts that historical rolling features at $t_0, t_1$ remain bit-for-bit identical.
+- **Negative leakage tests (`tests/test_data_and_features.py`):** Verify rolling invariance to future orders/same-timestamp tickets, `FeaturePipeline.fit` invariance to mutated val/test rows, and forbidden-column exclusion.
 
 ## 4. Maths Foundations
 - **Haversine (`features/geo.py`):** Pure NumPy implementation ($R = 6371\\text{{ km}}$) validated within `1e-3 km` against `math` reference scalar calculation.
@@ -389,7 +776,7 @@ def run_data_pipeline(settings: Settings | None = None) -> tuple[pd.DataFrame, p
     reports_dir = cfg.resolve_path(cfg.reports_dir)
     processed_dir.mkdir(parents=True, exist_ok=True)
 
-    cleaned = load_raw_orders(raw_path)
+    cleaned, raw_profile = load_raw_orders_with_profile(raw_path)
     enriched = build_enriched_tables(cleaned, seed=cfg.random_seed)
     validate_supporting_tables(
         orders=enriched.orders,
@@ -407,6 +794,7 @@ def run_data_pipeline(settings: Settings | None = None) -> tuple[pd.DataFrame, p
         support_tickets=enriched.support_tickets,
     )
     features["split"] = time_based_split(features)
+    validate_no_feature_leakage(features)
 
     pipeline = FeaturePipeline().fit(features.loc[features["split"] == "train"])
     features = pipeline.transform(features)
@@ -439,6 +827,46 @@ def run_data_pipeline(settings: Settings | None = None) -> tuple[pd.DataFrame, p
     opt_mb = round(opt_mem_bytes / 1_048_576, 2)
     reduction_rounded = round(mem_reduction_pct, 2)
     breach_rate_pct = float(features["sla_breach"].mean() * 100.0) if len(features) else 0.0
+
+    provenance: dict[str, object] = {
+        "raw_profile": raw_profile,
+        "seed": cfg.random_seed,
+        "table_counts": {
+            "orders": len(enriched.orders),
+            "restaurants": len(enriched.restaurants),
+            "prep_logs": len(enriched.prep_logs),
+            "rider_pings": len(enriched.rider_pings),
+            "support_tickets": len(enriched.support_tickets),
+        },
+        "synthetic_tables": [
+            "restaurants",
+            "prep_logs",
+            "rider_pings",
+            "support_tickets",
+        ],
+        "synthetic_order_fields": [
+            "customer_id",
+            "order_value_inr",
+            "refund_claimed",
+        ],
+        "splits": _summarize_splits(features),
+        "checkout_dense_features": list(CHECKOUT_DENSE_FEATURE_COLS),
+        "live_order_dense_features": list(LIVE_ORDER_DENSE_FEATURE_COLS),
+        "checkout_categorical_features": list(CHECKOUT_CATEGORICAL_FEATURE_COLS),
+        "live_order_categorical_features": list(LIVE_ORDER_CATEGORICAL_FEATURE_COLS),
+        "forbidden_post_outcome_cols": list(FORBIDDEN_POST_OUTCOME_COLS),
+        "feature_provenance": FEATURE_PROVENANCE,
+        "pipeline_metrics": {
+            "elapsed_seconds": round(elapsed_s, 2),
+            "naive_memory_mb": naive_mb,
+            "optimized_memory_mb": opt_mb,
+            "memory_reduction_pct": reduction_rounded,
+        },
+    }
+    (processed_dir / "dataset_provenance.json").write_text(
+        json.dumps(provenance, indent=2), encoding="utf-8"
+    )
+
     _write_week1_report(
         reports_dir=reports_dir,
         rows=len(features),
@@ -448,6 +876,7 @@ def run_data_pipeline(settings: Settings | None = None) -> tuple[pd.DataFrame, p
         optimized_memory_mb=opt_mb,
         memory_reduction_pct=reduction_rounded,
         elapsed_seconds=round(elapsed_s, 2),
+        provenance=provenance,
     )
 
     _logger.info(
