@@ -15,11 +15,19 @@ from orderpulse.data.loaders import iter_ping_chunks, load_raw_orders, optimize_
 from orderpulse.data.validation import validate_orders_table, validate_supporting_tables
 from orderpulse.features.geo import cosine_similarity_numpy, haversine_km
 from orderpulse.features.pipeline import (
+    CATEGORICAL_FEATURE_COLS,
+    CHECKOUT_CATEGORICAL_FEATURE_COLS,
+    CHECKOUT_DENSE_FEATURE_COLS,
     DENSE_FEATURE_COLS,
+    FEATURE_PROVENANCE,
+    FORBIDDEN_POST_OUTCOME_COLS,
+    LIVE_ORDER_CATEGORICAL_FEATURE_COLS,
+    LIVE_ORDER_DENSE_FEATURE_COLS,
     FeaturePipeline,
     build_feature_table,
     run_data_pipeline,
     time_based_split,
+    validate_no_feature_leakage,
 )
 from orderpulse.features.rolling import compute_rolling_features
 
@@ -238,6 +246,7 @@ def test_run_data_pipeline_end_to_end(sample_raw_csv: Path, tmp_path: Path) -> N
     assert (processed_dir / "features.parquet").exists()
     assert (processed_dir / "tickets.parquet").exists()
     assert (processed_dir / "feature_pipeline.pkl").exists()
+    assert (processed_dir / "dataset_provenance.json").exists()
     assert (reports_dir / "week1.md").exists()
     assert "Memory savings" in (reports_dir / "week1.md").read_text(encoding="utf-8")
     assert not features[list(DENSE_FEATURE_COLS)].isna().any().any()
@@ -462,3 +471,84 @@ def test_loaders_and_validation_edge_cases(tmp_path: Path) -> None:
             enriched.rider_pings,
             orphan_tickets,
         )
+
+
+def test_conditions_nan_rollover_and_preserved_columns(tmp_path: Path) -> None:
+    """Verify 'conditions NaN' normalization, midnight rollover, and Kaggle metadata preservation."""
+    from orderpulse.data.loaders import load_raw_orders_with_profile
+
+    csv_path = tmp_path / "edge_orders.csv"
+    csv_path.write_text(
+        "ID,Delivery_person_ID,Delivery_person_Age,Delivery_person_Ratings,"
+        "Restaurant_latitude,Restaurant_longitude,Delivery_location_latitude,Delivery_location_longitude,"
+        "Order_Date,Time_Orderd,Time_Order_picked,Weatherconditions,Road_traffic_density,"
+        "Vehicle_condition,Type_of_order,Type_of_vehicle,multiple_deliveries,Festival,City,Time_taken(min)\n"
+        "0x1 ,RDR1 ,29,4.6,12.9716,77.5946,12.9916,77.6146,19-03-2022,23:55:00,00:08:00,"
+        "conditions NaN,NaN ,2,Snack ,scooter ,1,No ,Metropolitian ,(min) 24\n"
+        "0x2 ,RDR2 ,31,4.8,19.0760,72.8777,19.1060,72.9077,20-03-2022,12:10:00,12:25:00,"
+        "conditions Stormy,Jam ,0,Meal ,motorcycle ,0,Yes ,Urban ,(min) 35\n",
+        encoding="utf-8",
+    )
+    cleaned, profile = load_raw_orders_with_profile(csv_path)
+    assert len(cleaned) == 2
+    assert "NaN" not in set(cleaned["weather"].astype(str))
+    assert profile["midnight_rollovers"] == 1
+    assert profile["raw_null_counts"]["Weatherconditions"] == 1  # type: ignore[index]
+    assert int(cleaned.loc[0, "vehicle_condition"]) == 2
+    assert str(cleaned.loc[0, "order_type"]) == "Snack"
+    delta_min = (
+        cleaned.loc[0, "picked_up_at"] - cleaned.loc[0, "order_placed_at"]
+    ).total_seconds() / 60.0
+    assert delta_min == pytest.approx(13.0)
+
+
+def test_feature_provenance_partition_and_fit_invariance(sample_raw_csv: Path) -> None:
+    """Verify checkout/live partition, forbidden-column exclusion, and train-only fit invariance."""
+    cleaned = load_raw_orders(sample_raw_csv)
+    enriched = build_enriched_tables(cleaned, seed=42)
+    features = build_feature_table(
+        enriched.orders,
+        enriched.restaurants,
+        enriched.prep_logs,
+        enriched.rider_pings,
+        enriched.support_tickets,
+    )
+    features["split"] = time_based_split(features)
+
+    assert set(CHECKOUT_DENSE_FEATURE_COLS).isdisjoint(set(LIVE_ORDER_DENSE_FEATURE_COLS))
+    assert set(CHECKOUT_DENSE_FEATURE_COLS) | set(LIVE_ORDER_DENSE_FEATURE_COLS) == set(
+        DENSE_FEATURE_COLS
+    )
+    assert set(CHECKOUT_CATEGORICAL_FEATURE_COLS).isdisjoint(
+        set(LIVE_ORDER_CATEGORICAL_FEATURE_COLS)
+    )
+    assert set(CHECKOUT_CATEGORICAL_FEATURE_COLS) | set(
+        LIVE_ORDER_CATEGORICAL_FEATURE_COLS
+    ) == set(CATEGORICAL_FEATURE_COLS)
+    assert (
+        set(DENSE_FEATURE_COLS) | set(CATEGORICAL_FEATURE_COLS)
+    ).isdisjoint(set(FORBIDDEN_POST_OUTCOME_COLS))
+    for col in (*DENSE_FEATURE_COLS, *CATEGORICAL_FEATURE_COLS, "kitchen_note"):
+        assert col in FEATURE_PROVENANCE
+
+    validate_no_feature_leakage(features)
+
+    # Confirm FeaturePipeline.fit(train) is bit-for-bit invariant to mutated val/test rows
+    base_pipe = FeaturePipeline().fit(features.loc[features["split"] == "train"])
+    mutated = features.copy()
+    mutated.loc[mutated["split"] != "train", "distance_km"] = 9999.0
+    mutated.loc[mutated["split"] != "train", "order_value_inr"] = 99999.0
+    mutated["weather"] = mutated["weather"].astype("string")
+    mutated.loc[mutated["split"] != "train", "weather"] = "UNSEEN_EXTREME"
+    mut_pipe = FeaturePipeline().fit(mutated.loc[mutated["split"] == "train"])
+    assert base_pipe.global_medians == mut_pipe.global_medians
+    assert base_pipe.cat_vocabs == mut_pipe.cat_vocabs
+    np.testing.assert_array_equal(base_pipe.scaler.mean_, mut_pipe.scaler.mean_)
+
+    # Confirm date-overlap detection raises ValueError
+    bad_split = features.copy()
+    first_val_idx = bad_split.index[bad_split["split"] == "val"][0]
+    first_train_ts = bad_split.loc[bad_split["split"] == "train", "order_placed_at"].iloc[0]
+    bad_split.loc[first_val_idx, "order_placed_at"] = first_train_ts
+    with pytest.raises(ValueError, match="overlapping calendar dates"):
+        validate_no_feature_leakage(bad_split)

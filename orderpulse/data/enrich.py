@@ -478,6 +478,10 @@ def build_enriched_tables(
             "sla_breach": sla_breach,
         }
     )
+    if "vehicle_condition" in orders.columns:
+        orders_enriched["vehicle_condition"] = orders["vehicle_condition"].astype("Int8")
+    if "order_type" in orders.columns:
+        orders_enriched["order_type"] = orders["order_type"].astype("category")
 
     # 6. Build prep_logs (one row per order_id)
     accepted_offset = pd.to_timedelta(rng.uniform(0.5, 3.0, size=n), unit="m")
