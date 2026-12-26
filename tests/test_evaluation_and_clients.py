@@ -114,6 +114,37 @@ async def test_openai_compatible_and_offline_llm_clients() -> None:
         tokens = [tok async for tok in client.stream([Message(role="user", content="test")])]
         assert "hello" in "".join(tokens)
 
+    # Structured output sends full JSON schema so small/local LLMs know exact field names
+    captured_bodies: list[dict[str, object]] = []
+
+    def _capture_handler(req: httpx.Request) -> httpx.Response:
+        captured_bodies.append(json.loads(req.content.decode("utf-8")))
+        return httpx.Response(200, json={"choices": [{"message": {"content": "{}"}}]})
+
+    orig_async_client = httpx.AsyncClient
+    with patch(
+        "orderpulse.agent.llm_client.httpx.AsyncClient",
+        side_effect=lambda *a, **kw: orig_async_client(
+            **{**kw, "transport": httpx.MockTransport(_capture_handler)}
+        ),
+    ):
+        schema_client = OpenAICompatibleLLMClient(
+            base_url="http://localhost:11434/v1",
+            model_name="qwen2.5:1.5b",
+            api_key="ollama",
+        )
+        await schema_client.complete(
+            [Message(role="user", content="test")],
+            tools=[],
+            response_model=ResolutionDecision,
+        )
+        await schema_client.aclose()
+    assert len(captured_bodies) == 1
+    rf = captured_bodies[0]["response_format"]
+    assert isinstance(rf, dict) and rf["type"] == "json_schema"
+    assert rf["json_schema"]["name"] == "ResolutionDecision"
+    assert "policy_clauses" in rf["json_schema"]["schema"]["properties"]
+
     offline = DeterministicOfflineLLMClient()
     for ctx_payload, msg in [
         (

@@ -24,7 +24,7 @@ OrderPulse combines a vectorised, leak-free Pandas pipeline, a multi-input PyTor
 ## 4. Reliability, Security, Ops & Verification
 - **Persistence & HITL Escalations:** WAL-mode SQLite ledger (`orderpulse/agent/storage.py`) with atomic idempotency, legacy JSONL one-time migration, operator-gated `GET /v1/escalations` and `POST /v1/escalations/{ticket_id}/resolve`, and Streamlit Escalation Queue + Drift/Live-E2E Health panel.
 - **Serving & Containers:** Async FastAPI with SSE streaming (`/v1/agent/resolve/stream`), HMAC-signed production caller auth, non-root `Dockerfile`, API-only `docker-compose.yml`, and shared-loopback UI overlay `docker-compose.ui.yml` validated in GitHub Actions CI.
-- **Quality Gates:** `ruff check` (`0` errors, `62` files formatted), `mypy --strict orderpulse/` (`50` source files, `0` issues), `pytest -q --cov=orderpulse` (**`67/67` passed, `96.56%` coverage**).
+- **Quality Gates:** `ruff check` (`0` errors, `62` files formatted), `mypy --strict orderpulse/` (`50` source files, `0` issues), `pytest -q --cov=orderpulse` (**`68/68` passed, `96.63%` coverage**).
 
 ## 5. Manual / External Next Steps
 1. Swap in the official Kaggle CSV (`data/raw/orders_base.csv`) and mentor-approved SOPs (`make data rag-index train eval live-eval drift`).

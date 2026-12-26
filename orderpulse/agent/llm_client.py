@@ -79,7 +79,14 @@ class OpenAICompatibleLLMClient:
             "temperature": 0.1,
         }
         if response_model is not None:
-            payload["response_format"] = {"type": "json_object"}
+            payload["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": response_model.__name__,
+                    "schema": response_model.model_json_schema(),
+                    "strict": False,
+                },
+            }
         if tools:
             payload["tools"] = [
                 {
