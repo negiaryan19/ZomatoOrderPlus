@@ -1,0 +1,68 @@
+{
+  "model_version": "v2",
+  "provenance": {
+    "sha256": "d293b6fc7157aef30fb34301216a3432ec895d407ce2ea9edddf942b416cdde1",
+    "test_date_min": "2022-03-31",
+    "test_date_max": "2022-04-06",
+    "test_tickets": 359,
+    "simulation_disclaimer": "Simulated tickets, PRD unit costs (INR 95/35/12), and CSAT assumptions \u2014 not observed Zomato production savings."
+  },
+  "cost_simulation": {
+    "n_orders": 6621,
+    "n_breaches": 73,
+    "breach_rate_pct": 1.103,
+    "tau_star": 0.13,
+    "tp": 48,
+    "fp": 110,
+    "fn": 25,
+    "tn": 6438,
+    "cost_assumptions_inr": {
+      "c_reactive": 95.0,
+      "c_proactive": 35.0,
+      "c_false_alarm": 12.0
+    },
+    "reactive_baseline_cost_per_1k_inr": 1047.42,
+    "orderpulse_cost_per_1k_inr": 811.81,
+    "savings_per_1k_inr": 235.61,
+    "savings_pct": 22.49,
+    "proactive_notification_rate": 0.6575,
+    "false_notification_rate": 0.0168,
+    "total_alert_rate": 0.0239,
+    "sensitivity": [
+      {
+        "scenario": "minus_30_pct",
+        "c_reactive_inr": 66.5,
+        "reactive_baseline_cost_per_1k_inr": 733.2,
+        "orderpulse_cost_per_1k_inr": 704.2,
+        "savings_per_1k_inr": 29.0,
+        "savings_pct": 3.96
+      },
+      {
+        "scenario": "base",
+        "c_reactive_inr": 95.0,
+        "reactive_baseline_cost_per_1k_inr": 1047.42,
+        "orderpulse_cost_per_1k_inr": 811.81,
+        "savings_per_1k_inr": 235.61,
+        "savings_pct": 22.49
+      },
+      {
+        "scenario": "plus_30_pct",
+        "c_reactive_inr": 123.5,
+        "reactive_baseline_cost_per_1k_inr": 1361.65,
+        "orderpulse_cost_per_1k_inr": 919.42,
+        "savings_per_1k_inr": 442.23,
+        "savings_pct": 32.48
+      }
+    ]
+  },
+  "agent_audit": {
+    "n_orders_checked": 30,
+    "policy_compliance": 1.0,
+    "refund_leakage_inr": 0,
+    "expected_escalations": 0,
+    "correct_escalations": 0,
+    "correct_escalation_rate": null,
+    "duplicate_credit_tested_order": "ZMT-MAA-20220401-001583",
+    "duplicate_credit_prevented": true
+  }
+}
