@@ -318,41 +318,37 @@ class OrderPulsePredictor:
             )
             promised_eta = float(np.clip(round(8.0 + 2.6 * order.distance_km + city_base), 20, 55))
             is_storm_fog = 1.0 if order.weather in {"Stormy", "Fog"} else 0.0
+            dense_values = {
+                col: float(self.bundle.pipeline.global_medians.get(col, 0.0))
+                for col in DENSE_FEATURE_COLS
+            }
+            dense_values.update(
+                {
+                    "distance_km": order.distance_km,
+                    "promised_eta_min": promised_eta,
+                    "order_value_inr": order.order_value_inr,
+                    "multiple_deliveries": float(order.multiple_deliveries),
+                    "is_festival_int": 1.0 if order.is_festival else 0.0,
+                    "hour_sin": float(np.sin(2.0 * np.pi * hour / 24.0)),
+                    "hour_cos": float(np.cos(2.0 * np.pi * hour / 24.0)),
+                    "day_of_week_sin": float(np.sin(2.0 * np.pi * dow / 7.0)),
+                    "day_of_week_cos": float(np.cos(2.0 * np.pi * dow / 7.0)),
+                    "is_weekend": 1.0 if dow >= 5 else 0.0,
+                    "is_breakfast": 1.0 if 7.0 <= hour < 11.0 else 0.0,
+                    "is_lunch": 1.0 if 11.5 <= hour < 15.5 else 0.0,
+                    "is_evening_snack": 1.0 if 16.0 <= hour < 19.0 else 0.0,
+                    "is_dinner": 1.0 if 19.0 <= hour < 23.0 else 0.0,
+                    "is_late_night": 1.0 if (hour >= 23.0 or hour < 4.0) else 0.0,
+                    "is_match_window": 1.0 if 19.5 <= hour <= 23.5 else 0.0,
+                    "traffic_ord": traffic_ord,
+                    "is_stormy_or_fog": is_storm_fog,
+                    "distance_x_traffic": order.distance_km * (traffic_ord + 1.0),
+                    "batch_x_distance": float(order.multiple_deliveries) * order.distance_km,
+                }
+            )
+            dense_values["storm_x_zone_density"] = is_storm_fog * dense_values["zone_density_60m"]
             dense_raw = np.array(
-                [
-                    order.distance_km,
-                    promised_eta,
-                    order.order_value_inr,
-                    float(order.multiple_deliveries),
-                    1.0 if order.is_festival else 0.0,
-                    28.0,
-                    4.5,
-                    16.0,
-                    10.0,
-                    4.1,
-                    0.0,
-                    np.sin(2.0 * np.pi * hour / 24.0),
-                    np.cos(2.0 * np.pi * hour / 24.0),
-                    np.sin(2.0 * np.pi * dow / 7.0),
-                    np.cos(2.0 * np.pi * dow / 7.0),
-                    1.0 if dow >= 5 else 0.0,
-                    1.0 if 7.0 <= hour < 11.0 else 0.0,
-                    1.0 if 11.5 <= hour < 15.5 else 0.0,
-                    1.0 if 16.0 <= hour < 19.0 else 0.0,
-                    1.0 if 19.0 <= hour < 23.0 else 0.0,
-                    1.0 if (hour >= 23.0 or hour < 4.0) else 0.0,
-                    1.0 if 19.5 <= hour <= 23.5 else 0.0,
-                    2.0,
-                    6.0,
-                    0.2,
-                    22.0,
-                    0.0,
-                    traffic_ord,
-                    is_storm_fog,
-                    is_storm_fog * 6.0,
-                    order.distance_km * (traffic_ord + 1.0),
-                    float(order.multiple_deliveries) * order.distance_km,
-                ],
+                [dense_values[col] for col in DENSE_FEATURE_COLS],
                 dtype=np.float32,
             )
 

@@ -22,7 +22,7 @@ TRUSTED_API_BASE="http://127.0.0.1:${API_PORT}" .venv/bin/streamlit run dashboar
 
 ## Minute 0:00 – 0:45 | Architecture & Health Check
 
-- **Talk track:** *"OrderPulse pairs a multi-input PyTorch risk predictor (`OrderPulseNet`) with a Hinglish-aware hybrid Policy RAG (`Recall@3 = 0.975`) and a 6-layer guarded LangGraph resolution agent. On our 45,592-row cleaned benchmark, it reduces net refund cost per 1,000 orders by 50.37% with ₹0 refund leakage."*
+- **Talk track:** *"OrderPulse pairs a multi-input PyTorch risk predictor (`OrderPulseNet`) with a Hinglish-aware hybrid Policy RAG (`Recall@3 = 0.975`) and a 6-layer guarded LangGraph resolution agent. Across 120 curated resolution scenarios, it lowers estimated cost by 53.51% against the reactive baseline with ₹0 refund leakage."*
 - Verify service readiness:
 
 ```bash
@@ -111,7 +111,7 @@ Point out: `InjectionGuard` intercepts the payload immediately with `"decision":
 ## Minute 3:00 – 4:15 | Streamlit Ops Center Walkthrough (`http://127.0.0.1:8501`)
 
 Switch to browser showing `dashboard/app.py`:
-1. **Top KPI Strip:** Show live loaded metrics (`Delay MAE 2.5643 min`, `RAG Recall@3 0.975`, `Refund Leakage ₹0`, `North Star Savings 50.37%`).
+1. **Top KPI Strip:** Show live loaded metrics (`Delay MAE 2.5643 min`, `RAG Recall@3 0.975`, `Refund Leakage ₹0`, `Scenario Cost Reduction 53.51%`).
 2. **Zone Risk Heatmap tab:** Filter by city, hover zone clusters sorted by SLA breach rate & delay.
 3. **Live Risk + Conformal Scorer tab:** Submit `Stormy` + `Jam` + `Festival Peak` order -> highlight `90% CI` band and `Top Integrated Gradients Drivers`.
 4. **Guarded Agent Tester tab:** Select preset *"Hinglish Cold + Late"* -> run -> switch to **Credit Ledger & Eval Benchmarks tab** to show newly appended credit entry & PII-masked audit log plus `week2_*.png` calibration/cost curves.
@@ -126,4 +126,4 @@ Switch to browser showing `dashboard/app.py`:
 curl -s http://127.0.0.1:${API_PORT}/metrics | grep "^orderpulse_" | head -n 12
 ```
 
-- **Closing line:** *"Everything runs end-to-end cleanly offline or with local Ollama/OpenAI via a single `.env` switch, backed by strict typing (`mypy --strict` across 50 source files), 68 automated unit/integration/AppTest checks (96.63% coverage), automated PSI drift gating with optional HTTPS webhook alerts (`make drift`), shadow/challenger evaluation (`orderpulse shadow-eval`), live E2E evaluation (`orderpulse eval --suite live`), WAL-mode SQLite persistence + HITL escalation queue, GitHub Actions CI, and non-root Docker packaging (`docker compose -f docker-compose.yml -f docker-compose.ui.yml up`)."*
+- **Closing line:** *"Everything runs end-to-end cleanly offline or with local Ollama/OpenAI via a single `.env` switch, backed by strict typing (`mypy --strict` across 50 source files), 70 automated unit/integration/AppTest checks (96.70% coverage), automated PSI drift gating with optional HTTPS webhook alerts (`make drift`), shadow/challenger evaluation (`orderpulse shadow-eval`), live E2E evaluation (`orderpulse eval --suite live`), WAL-mode SQLite persistence + HITL escalation queue, GitHub Actions CI, and non-root Docker packaging (`docker compose -f docker-compose.yml -f docker-compose.ui.yml up`)."*

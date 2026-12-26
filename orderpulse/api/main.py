@@ -91,8 +91,13 @@ class SlidingWindowRateLimiter:
             dq.append(now)
 
 
-def _to_order_features(payload: RiskScoreRequest) -> OrderFeatures:
-    """Map API ``RiskScoreRequest`` to domain ``OrderFeatures``."""
+def _to_order_features(
+    payload: RiskScoreRequest,
+    ctx: AppContainer | None = None,
+) -> OrderFeatures:
+    """Map a request to canonical stored features when the order is known."""
+    if ctx is not None and payload.order_id in ctx.store.features_by_id:
+        return ctx.store.get_order_features(payload.order_id)
     return OrderFeatures(
         order_id=payload.order_id,
         restaurant_id=payload.restaurant_id,
@@ -381,7 +386,7 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
     ) -> RiskScoreResponse:
         """Predict delivery delay and calibrated SLA breach probability for a live order."""
         t0 = time.perf_counter()
-        order_features = _to_order_features(payload)
+        order_features = _to_order_features(payload, ctx)
         pred = await ctx.predictor.predict(order_features)
         if ctx.shadow_predictor is not None:
             task = asyncio.create_task(
@@ -404,7 +409,7 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
         """Predict calibrated SLA breach risk and conformal intervals across a batch."""
         t0 = time.perf_counter()
         preds = await asyncio.gather(
-            *(ctx.predictor.predict(_to_order_features(item)) for item in payload.orders)
+            *(ctx.predictor.predict(_to_order_features(item, ctx)) for item in payload.orders)
         )
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         return BatchRiskScoreResponse(

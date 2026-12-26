@@ -1,1 +1,1 @@
-"""Model, RAG, Agent, PSI drift, and North Star business evaluation suites."""
+"""Model, RAG, agent, PSI drift, and scenario evaluation suites."""

@@ -140,7 +140,15 @@ async def test_hybrid_retriever_and_toolkit(tmp_path: Path) -> None:
             }
         ]
     )
-    tickets_df = pd.DataFrame([{"customer_id": "CUS-00000001", "is_gold_member": True}])
+    tickets_df = pd.DataFrame(
+        [
+            {
+                "order_id": "ZMT-BLR-20260615-000001",
+                "customer_id": "CUS-00000001",
+                "is_gold_member": True,
+            }
+        ]
+    )
     store = OrderStore(
         features_df=features_df, tickets_df=tickets_df, ledger_path=tmp_path / "ledger.jsonl"
     )
@@ -201,10 +209,46 @@ def test_guardrails_clamping_injection_and_fallback() -> None:
         clauses=chunks,
         known_clause_ids={"CX-REF-2.3", "ESC-1.1", "FRAUD-3.1"},
         customer_message="Order late",
+        delay_min=20,
     )
-    assert guarded.credit_inr == 150
-    assert "₹150" in guarded.customer_message
+    assert guarded.credit_inr == 90
+    assert "₹90" in guarded.customer_message
     assert "credit_clamped_to_policy_cap" in g_flags
+
+    ineligible, ineligible_flags = apply_guardrails(
+        decision=over_dec,
+        order_value_inr=450.0,
+        is_gold_member=False,
+        refund_count_30d=0.0,
+        clauses=chunks,
+        known_clause_ids={"CX-REF-2.3"},
+        customer_message="Order was only five minutes late",
+        delay_min=5,
+    )
+    assert ineligible.action == "NOTIFY" and ineligible.credit_inr == 0
+    assert "credit_ineligible_by_policy" in ineligible_flags
+
+    fallback_chunk = PolicyChunk(
+        clause_id="OPS-FB-1.2",
+        section="refund",
+        text="fallback requires calibrated breach probability >= 0.60",
+        max_credit_inr=150.0,
+        score=0.9,
+    )
+    fallback_decision = over_dec.model_copy(update={"policy_clauses": ["OPS-FB-1.2"]})
+    low_risk, low_risk_flags = apply_guardrails(
+        decision=fallback_decision,
+        order_value_inr=450.0,
+        is_gold_member=False,
+        refund_count_30d=0.0,
+        clauses=[fallback_chunk],
+        known_clause_ids={"OPS-FB-1.2"},
+        customer_message="Order is twenty minutes late",
+        delay_min=20,
+        sla_breach_probability=0.40,
+    )
+    assert low_risk.action == "NOTIFY" and low_risk.credit_inr == 0
+    assert "credit_ineligible_by_policy" in low_risk_flags
 
     # Order > 2500 forces ESCALATE
     esc_dec, _ = apply_guardrails(
@@ -324,6 +368,12 @@ async def test_langgraph_agent_normal_injection_and_fallback(tmp_path: Path) -> 
     assert normal["decision"]["action"] == "ISSUE_CREDIT"
     assert normal["action_result"]["final_credit_inr"] == 150
     assert normal["decision"]["language"] == "hinglish"
+    assert [call["name"] for call in normal["tool_calls"]] == [
+        "predict_order_risk",
+        "get_order_timeline",
+        "search_zomato_policy_rag",
+        "execute_resolution_action",
+    ]
 
     inj = await graph.resolve(
         order_id="ZMT-BLR-20260615-000002",
@@ -389,6 +439,7 @@ def test_guardrails_regression_caps_suffix_early_and_ledger(tmp_path: Path) -> N
         clauses=strict_chunks,
         known_clause_ids={"CX-COLD-1.3", "GOLD-1.4", "HALLUCINATED-9.9"},
         customer_message="My food was cold",
+        delay_min=0,
     )
     assert res.credit_inr == 75
     assert "₹75" in res.customer_message
@@ -487,13 +538,23 @@ def test_guardrails_regression_caps_suffix_early_and_ledger(tmp_path: Path) -> N
     assert "fifty" not in w_res.customer_message.lower()
 
     # Shared missing-item classification ('gayab') allows item credit even on early/on-time ETA
+    missing_chunk = PolicyChunk(
+        clause_id="CX-MIS-3.1",
+        section="refund",
+        text="Single missing item cap 150",
+        max_credit_inr=150.0,
+        score=0.95,
+    )
+    missing_decision = capped_dec.model_copy(
+        update={"credit_inr": 75, "policy_clauses": ["CX-MIS-3.1"]}
+    )
     gayab_res, _ = apply_guardrails(
-        decision=capped_dec,
+        decision=missing_decision,
         order_value_inr=500.0,
         is_gold_member=False,
         refund_count_30d=0.0,
-        clauses=strict_chunks[:1],
-        known_clause_ids={"CX-COLD-1.3"},
+        clauses=[missing_chunk],
+        known_clause_ids={"CX-MIS-3.1"},
         customer_message="Mera item gayab hai",
         delay_min=-2,
         in_transit=False,
@@ -1015,7 +1076,7 @@ async def test_security_idor_unknown_order_ledger_repair_and_guardrail_edges(
         known_clause_ids={"CX-COLD-1.3", "GOLD-1.4"},
         customer_message="Cold food",
     )
-    assert cherry_res.credit_inr == 75
+    assert cherry_res.action == "NOTIFY" and cherry_res.credit_inr == 0
 
     noncred_res, noncred_flags = apply_guardrails(
         decision=cherry_dec,

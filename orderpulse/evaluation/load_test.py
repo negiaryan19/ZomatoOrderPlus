@@ -65,23 +65,31 @@ async def _fire_risk_requests(
     return await _fire_requests(client, url, payload, n_requests, concurrency)
 
 
-def _sample_agent_target(features_path: object) -> tuple[str, str]:
-    """Resolve a valid (order_id, customer_id) pair from features.parquet when available."""
+def _sample_agent_targets(features_path: object, limit: int) -> list[tuple[str, str]]:
+    """Resolve distinct ``(order_id, customer_id)`` pairs for full agent requests."""
     default_pair = ("ZMT-BLR-20260615-000001", "CUS-00000001")
     try:
         from pathlib import Path
 
         path = Path(str(features_path))
         if not path.exists():
-            return default_pair
+            return [default_pair]
         import pandas as pd
 
-        frame = pd.read_parquet(path, columns=["order_id", "customer_id"]).head(1)
+        frame = pd.read_parquet(path, columns=["order_id", "customer_id"]).drop_duplicates(
+            subset=["order_id"]
+        )
         if frame.empty:
-            return default_pair
-        return str(frame["order_id"].iloc[0]), str(frame["customer_id"].iloc[0])
+            return [default_pair]
+        sampled = frame.head(max(1, limit))
+        return [
+            (str(order_id), str(customer_id))
+            for order_id, customer_id in zip(
+                sampled["order_id"], sampled["customer_id"], strict=True
+            )
+        ]
     except Exception:
-        return default_pair
+        return [default_pair]
 
 
 async def _fire_agent_requests(
@@ -89,39 +97,52 @@ async def _fire_agent_requests(
     url: str,
     n_requests: int,
     concurrency: int,
+    targets: list[tuple[str, str]],
     api_auth_token: str = "orderpulse-local-dev-token",
-    order_id: str = "ZMT-BLR-20260615-000001",
-    customer_id: str = "CUS-00000001",
-    idempotency_key: str = "load-test-agent-default",
+    idempotency_prefix: str = "load-test-agent",
 ) -> tuple[list[float], int]:
-    """Run concurrent POST requests to ``/v1/agent/resolve``."""
-    payload: dict[str, object] = {
-        "order_id": order_id,
-        "customer_id": customer_id,
-        "channel": "chat",
-        "message": "bhai 50 min ho gaye, khana thanda aaya, refund chahiye",
-        "idempotency_key": idempotency_key,
-    }
-    headers = {
-        "Authorization": f"Bearer {api_auth_token}",
-        "X-Customer-Id": customer_id,
-    }
+    """Run distinct full-resolution requests without measuring idempotent replays."""
     import hashlib
     import hmac
 
-    headers["X-Customer-Signature"] = hmac.new(
-        api_auth_token.encode("utf-8"),
-        customer_id.encode("utf-8"),
-        hashlib.sha256,
-    ).hexdigest()
-    return await _fire_requests(
-        client,
-        url,
-        payload,
-        n_requests,
-        concurrency,
-        headers=headers,
-    )
+    sem = asyncio.Semaphore(concurrency)
+    latencies: list[float] = []
+    errors = 0
+
+    async def _one(idx: int) -> None:
+        nonlocal errors
+        order_id, customer_id = targets[idx % len(targets)]
+        payload: dict[str, object] = {
+            "order_id": order_id,
+            "customer_id": customer_id,
+            "channel": "chat",
+            "message": "bhai 50 min ho gaye, khana thanda aaya, refund chahiye",
+            "idempotency_key": f"{idempotency_prefix}-{idx}",
+        }
+        headers = {
+            "Authorization": f"Bearer {api_auth_token}",
+            "X-Customer-Id": customer_id,
+            "X-Customer-Signature": hmac.new(
+                api_auth_token.encode("utf-8"),
+                customer_id.encode("utf-8"),
+                hashlib.sha256,
+            ).hexdigest(),
+        }
+        async with sem:
+            t0 = time.perf_counter()
+            try:
+                response = await client.post(url, json=payload, headers=headers)
+            except httpx.RequestError as exc:
+                _logger.warning("load_test_request_error", url=url, error=str(exc))
+                errors += 1
+                return
+            if response.status_code != 200:
+                errors += 1
+                return
+            latencies.append((time.perf_counter() - t0) * 1000.0)
+
+    await asyncio.gather(*[_one(idx) for idx in range(n_requests)])
+    return latencies, errors
 
 
 async def run_load_test(
@@ -156,18 +177,18 @@ async def run_load_test(
         risk_lats, risk_errs = await _fire_risk_requests(
             client, "/v1/risk/score", n_risk_requests, concurrency
         )
-        order_id, customer_id = _sample_agent_target(
-            cfg.resolve_path(cfg.processed_dir) / "features.parquet"
+        targets = _sample_agent_targets(
+            cfg.resolve_path(cfg.processed_dir) / "features.parquet",
+            limit=n_agent_requests,
         )
         agent_lats, agent_errs = await _fire_agent_requests(
             client,
             "/v1/agent/resolve",
             n_agent_requests,
             concurrency,
+            targets=targets,
             api_auth_token=cfg.api_auth_token,
-            order_id=order_id,
-            customer_id=customer_id,
-            idempotency_key=f"load-test-{int(time.time())}",
+            idempotency_prefix=f"load-test-{int(time.time())}",
         )
 
     def _pct(vals: list[float], q: int) -> float:

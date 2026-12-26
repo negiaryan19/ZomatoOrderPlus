@@ -142,6 +142,56 @@ def test_sqlite_multi_connection_concurrent_resolve_and_append(tmp_path: Path) -
     verify_repo.close()
 
 
+def test_sqlite_allows_only_one_autonomous_credit_per_order(tmp_path: Path) -> None:
+    """Verify different request IDs cannot race two autonomous credits onto one order."""
+    db_path = tmp_path / "one-credit.db"
+    setup_repo = SQLiteLedgerRepository(db_path)
+    setup_repo.close()
+
+    def _worker(idx: int) -> bool:
+        repo = SQLiteLedgerRepository(db_path)
+        try:
+            return repo.append_ledger_entry(
+                {
+                    "ledger_id": f"LDG-{idx}",
+                    "operation_id": f"op-{idx}",
+                    "order_id": "O-ONE",
+                    "action": "ISSUE_CREDIT",
+                    "credit_inr": 90,
+                }
+            )
+        finally:
+            repo.close()
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(_worker, range(8)))
+
+    assert results.count(True) == 1
+    repo = SQLiteLedgerRepository(db_path)
+    assert repo.get_order_credit_total("O-ONE") == 90
+    repo.close()
+
+
+def test_gold_membership_is_bound_to_the_order(tmp_path: Path) -> None:
+    """Verify a later Gold order does not upgrade an older standard order."""
+    features = pd.DataFrame(
+        [
+            {"order_id": "O-OLD", "customer_id": "C-1", "actual_delivery_min": 30},
+            {"order_id": "O-NEW", "customer_id": "C-1", "actual_delivery_min": 30},
+        ]
+    )
+    tickets = pd.DataFrame(
+        [
+            {"order_id": "O-OLD", "customer_id": "C-1", "is_gold_member": False},
+            {"order_id": "O-NEW", "customer_id": "C-1", "is_gold_member": True},
+        ]
+    )
+    store = OrderStore(features_df=features, tickets_df=tickets, ledger_path=tmp_path / "l.jsonl")
+
+    assert store.get_timeline("O-OLD").is_gold_member is False
+    assert store.get_timeline("O-NEW").is_gold_member is True
+
+
 def test_in_memory_and_jsonl_escalation_fallback(tmp_path: Path) -> None:
     """Verify OrderStore escalation lifecycle works cleanly without SQLite."""
     ledger_path = tmp_path / "credit_ledger.jsonl"

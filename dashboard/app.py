@@ -127,7 +127,10 @@ def main() -> None:
     k2.metric("RAG Recall@3", f"{rag_rep.get('best_recall_at_3', 'N/A')}")
     leakage_val = agent_rep.get("refund_leakage_inr")
     k3.metric("Refund Leakage", f"₹{leakage_val}" if leakage_val is not None else "N/A")
-    k4.metric("North Star Savings", f"{agent_rep.get('north_star_reduction_pct', 'N/A')}%")
+    k4.metric(
+        "Scenario Cost Reduction",
+        f"{agent_rep.get('scenario_cost_reduction_pct', 'N/A')}%",
+    )
 
     tab_map, tab_risk, tab_agent, tab_escalations, tab_ledger = st.tabs(
         [

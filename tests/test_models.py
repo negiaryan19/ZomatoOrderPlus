@@ -13,6 +13,7 @@ from orderpulse.data.enrich import build_enriched_tables
 from orderpulse.data.loaders import load_raw_orders
 from orderpulse.features.pipeline import (
     CATEGORICAL_FEATURE_COLS,
+    DENSE_FEATURE_COLS,
     FeaturePipeline,
     build_feature_table,
     time_based_split,
@@ -255,6 +256,14 @@ def test_conformal_quantile_coverage_and_integrated_gradients(
     assert conformal_interval_coverage(test_preds, test_targets, q_hat) >= 0.80
 
     _, pipeline, _ = _build_mini_features(sample_raw_csv)
+    pipeline.global_medians.update(
+        {
+            "kitchen_load_30m": 1.25,
+            "zone_density_60m": 4.5,
+            "rider_rolling_speed_kmph": 13.25,
+            "refund_count_30d": 2.0,
+        }
+    )
     vocab_sizes = {c: len(pipeline.cat_vocabs[c]) for c in CATEGORICAL_FEATURE_COLS}
     arch = ModelArchConfig(vocab_sizes=vocab_sizes)
     model = OrderPulseNet(arch)
@@ -270,19 +279,26 @@ def test_conformal_quantile_coverage_and_integrated_gradients(
     )
     bundle = registry.load("v_conf")
     predictor = OrderPulsePredictor(bundle=bundle)
-    pred = predictor.predict_sync(
-        OrderFeatures(
-            order_id="ZMT-BLR-20260615-000777",
-            restaurant_id="RST-BLR-0001",
-            zone_id="BLR-ZONE-01",
-            order_placed_at=datetime.now(UTC),
-            distance_km=5.4,
-            weather="Stormy",
-            traffic_density="Jam",
-            is_festival=True,
-            kitchen_note="biryani delayed",
-        )
+    request_features = OrderFeatures(
+        order_id="ZMT-BLR-20260615-000777",
+        restaurant_id="RST-BLR-0001",
+        zone_id="BLR-ZONE-01",
+        order_placed_at=datetime.now(UTC),
+        distance_km=5.4,
+        weather="Stormy",
+        traffic_density="Jam",
+        is_festival=True,
+        kitchen_note="biryani delayed",
     )
+    _, dense_raw, _ = predictor._order_to_arrays(request_features)
+    for column, expected in {
+        "kitchen_load_30m": 1.25,
+        "zone_density_60m": 4.5,
+        "rider_rolling_speed_kmph": 13.25,
+        "refund_count_30d": 2.0,
+    }.items():
+        assert dense_raw[DENSE_FEATURE_COLS.index(column)] == pytest.approx(expected)
+    pred = predictor.predict_sync(request_features)
     assert pred.delay_interval_low is not None and pred.delay_interval_high is not None
     assert pred.delay_interval_coverage == pytest.approx(0.90)
     assert pred.delay_interval_low == pytest.approx(pred.predicted_delay_min - 4.2, abs=0.05)

@@ -21,7 +21,7 @@ class LedgerRepository(Protocol):
         ...
 
     def append_ledger_entry(self, entry: dict[str, object]) -> bool:
-        """Atomically persist a credit entry; return ``False`` on duplicate ``operation_id``."""
+        """Atomically persist one autonomous credit per order and operation."""
         ...
 
     def get_order_credit_total(self, order_id: str) -> int:
@@ -80,8 +80,8 @@ class SQLiteLedgerRepository:
         )
         self._conn.row_factory = sqlite3.Row
         with self._lock:
+            self._conn.execute("PRAGMA busy_timeout=30000")
             self._conn.execute("PRAGMA journal_mode=WAL")
-            self._conn.execute("PRAGMA busy_timeout=5000")
             self._conn.execute("PRAGMA foreign_keys=ON")
             self._conn.execute(
                 """
@@ -148,7 +148,7 @@ class SQLiteLedgerRepository:
         return records
 
     def append_ledger_entry(self, entry: dict[str, object]) -> bool:
-        """Atomically insert a credit ledger record using ``operation_id`` uniqueness."""
+        """Atomically insert a credit unless its operation or order was already credited."""
         ledger_id = entry.get("ledger_id")
         ledger_id_val = str(ledger_id) if isinstance(ledger_id, str) and ledger_id else None
         op_id = entry.get("operation_id")
@@ -161,6 +161,17 @@ class SQLiteLedgerRepository:
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
+                already_credited = self._conn.execute(
+                    """
+                    SELECT 1 FROM credit_ledger
+                    WHERE order_id = ? AND credit_inr > 0
+                    LIMIT 1
+                    """,
+                    (order_id,),
+                ).fetchone()
+                if credit_inr > 0 and already_credited is not None:
+                    self._conn.execute("COMMIT")
+                    return False
                 cur = self._conn.execute(
                     """
                     INSERT OR IGNORE INTO credit_ledger
