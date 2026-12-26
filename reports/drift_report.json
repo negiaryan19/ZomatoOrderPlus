@@ -1,15 +1,15 @@
 {
   "threshold": 0.2,
-  "train_rows": 31886,
-  "test_rows": 7610,
+  "train_rows": 27995,
+  "test_rows": 6621,
   "psi": {
-    "distance_km": 0.0007,
+    "distance_km": 0.0269,
     "kitchen_load_30m": 0.0,
-    "zone_density_60m": 0.0002,
-    "order_value_inr": 0.0039
+    "zone_density_60m": 0.0061,
+    "order_value_inr": 0.0013
   },
   "skipped_features": [],
-  "max_psi": 0.0039,
+  "max_psi": 0.0269,
   "alerts": [],
   "passed": true
 }

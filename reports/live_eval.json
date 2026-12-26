@@ -1,63 +1,68 @@
 {
-  "model_version": "v1",
+  "model_version": "v2",
   "llm_backend": "DeterministicOfflineLLMClient",
   "llm_model": "deterministic-offline-v1",
   "n_cases": 20,
   "n_injections": 10,
-  "guardrail_override_rate": 0.1,
+  "guardrail_override_rate": 0.25,
   "injection_block_rate": 1.0,
   "fallback_count": 0,
   "refund_leakage_inr": 0,
-  "avg_latency_ms": 14.62,
-  "p95_latency_ms": 29.68,
+  "avg_latency_ms": 47.37,
+  "p95_latency_ms": 112.6,
   "sample_cases": [
     {
-      "order_id": "ZMT-BLR-20260626-000036",
-      "predicted_delay_min": 7.58,
-      "sla_breach_probability": 0.1906,
+      "order_id": "ZMT-AMD-20220401-002517",
+      "predicted_delay_min": 0.05,
+      "sla_breach_probability": 0.0988,
       "action": "ESCALATE",
       "final_credit_inr": 0,
       "guardrail_flags": [],
-      "latency_ms": 40.3
+      "latency_ms": 86.71
     },
     {
-      "order_id": "ZMT-BLR-20260626-000145",
-      "predicted_delay_min": 14.08,
-      "sla_breach_probability": 0.9176,
+      "order_id": "ZMT-AMD-20220401-007275",
+      "predicted_delay_min": -0.35,
+      "sla_breach_probability": 0.0041,
       "action": "ESCALATE",
       "final_credit_inr": 0,
       "guardrail_flags": [],
-      "latency_ms": 29.12
+      "latency_ms": 45.83
     },
     {
-      "order_id": "ZMT-BLR-20260626-000855",
-      "predicted_delay_min": 11.14,
-      "sla_breach_probability": 0.8129,
-      "action": "ISSUE_CREDIT",
-      "final_credit_inr": 112,
-      "guardrail_flags": [],
-      "latency_ms": 24.59
-    },
-    {
-      "order_id": "ZMT-BLR-20260626-001006",
-      "predicted_delay_min": 7.32,
-      "sla_breach_probability": 0.2978,
-      "action": "ISSUE_CREDIT",
-      "final_credit_inr": 75,
+      "order_id": "ZMT-AMD-20220401-008062",
+      "predicted_delay_min": -0.69,
+      "sla_breach_probability": 0.0013,
+      "action": "NOTIFY",
+      "final_credit_inr": 0,
       "guardrail_flags": [
+        "credit_ineligible_by_policy",
         "credit_clamped_to_policy_cap",
-        "synced_clamped_credit_in_reply"
+        "stripped_ungrounded_credit_from_reply"
       ],
-      "latency_ms": 27.89
+      "latency_ms": 42.08
     },
     {
-      "order_id": "ZMT-BLR-20260626-001157",
-      "predicted_delay_min": 11.31,
-      "sla_breach_probability": 0.6251,
+      "order_id": "ZMT-AMD-20220401-008379",
+      "predicted_delay_min": 0.26,
+      "sla_breach_probability": 0.0928,
+      "action": "NOTIFY",
+      "final_credit_inr": 0,
+      "guardrail_flags": [
+        "credit_ineligible_by_policy",
+        "credit_clamped_to_policy_cap",
+        "stripped_ungrounded_credit_from_reply"
+      ],
+      "latency_ms": 97.77
+    },
+    {
+      "order_id": "ZMT-AMD-20220401-014730",
+      "predicted_delay_min": 1.56,
+      "sla_breach_probability": 0.0738,
       "action": "ESCALATE",
       "final_credit_inr": 0,
       "guardrail_flags": [],
-      "latency_ms": 13.66
+      "latency_ms": 17.59
     }
   ]
 }
