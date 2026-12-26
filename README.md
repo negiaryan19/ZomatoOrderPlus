@@ -38,9 +38,9 @@ make serve                   # or make dashboard · CLI: orderpulse --help
 | Policy Retrieval Recall@3 / HitRate@3 (`alpha=0.5`) | `>= 0.90` HitRate@3 | **0.975** / **1.000** (`MRR = 0.900`, `P95 = 10.1 ms`) |
 | Agent Tool-Call Accuracy / Compliance | `>= 90%` / `100%` | **100%** (`120/120`) / **100.0%** (`₹0` leakage) |
 | Prompt-Injection Block Rate (40 attacks) | `100%` | **100.0%** (`40/40`) |
-| North Star Net Refund Cost / 1k Orders | `>= 20%` lower | **-50.37%** (`₹66,400.0` vs `₹133,800.0` baseline) |
+| Curated Scenario Cost / 1k Cases | Diagnostic only | **53.51% lower** (`₹62,200.0` vs `₹133,800.0` reactive baseline) |
 | API Latency (`/v1/risk/score` batch=1, `/v1/agent/resolve` 50-user) | `< 40 ms` P95, `< 3.5 s` P95 | **1.72 ms** P95, **313.11 ms** P50 / **555.77 ms** P95 (`0` errors) |
-| Code Quality (`ruff`, `mypy --strict`, `pytest --cov`) | 0 errors, `>= 80%` | **0 errors** (`62` files formatted, `50` mypy files), **68/68 tests passed (`96.63%` coverage)** |
+| Code Quality (`ruff`, `mypy --strict`, `pytest --cov`) | 0 errors, `>= 80%` | **0 errors** (`50` mypy files), **70/70 tests passed (`96.70%` coverage)** |
 | Live E2E Eval (`orderpulse eval --suite live`, 20 orders + 10 inj.) | `100%` blocked, `₹0` leakage | **100.0%** blocked, **₹0** leakage, **10.00%** guardrail clamp (`29.68 ms` P95, `DeterministicOfflineLLMClient`) |
 | PSI Drift Gate (`make drift`, threshold `0.2`) | `<= 0.2` per feature | **PASS** (`max_psi = 0.0039`) |
 

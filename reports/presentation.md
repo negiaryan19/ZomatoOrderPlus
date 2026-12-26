@@ -11,14 +11,16 @@
 
 ---
 
-## Slide 2 — North Star Business Impact
+## Slide 2 — Scenario Evaluation & Safety
 | KPI | Baseline / PRD Target | OrderPulse Measured |
 | :--- | :--- | :--- |
-| **North Star Net Refund Cost / 1k Orders** | `₹133,800.0` reactive (`>= 20%` cut) | **`₹66,400.0` (`-50.37%`)** |
+| **Curated Scenario Cost / 1k Cases** | `₹133,800.0` reactive diagnostic | **`₹62,200.0` (`53.51%` lower)** |
 | **Refund Leakage Above Policy Cap** | `₹0` | **`₹0`** |
 | **SLA Breach Prevention Savings (Model Only)** | Reactive `₹41,782.52 / 1k` | **`₹23,269.91 / 1k` saved** at `tau* = 0.17` |
 | **Prompt Injection Block Rate (40 Attacks)** | `100%` | **`100.0%` (`40/40`)** |
 | **SOP Compliance & Tool-Call Accuracy (120 Cases)** | `100%` / `>= 90%` | **`100.0%` / `100.0%`** |
+
+The cost comparison uses the same 120 curated agent scenarios as the safety evaluation. A held-out-month business evaluation is still required for the North Star KPI.
 
 ---
 
@@ -112,7 +114,7 @@ flowchart LR
   3. **Guarded Agent Tester** with Hinglish, over-refund clamp, prompt-injection presets, and live **SSE streaming**.
   4. **Escalation Queue** backed by WAL-mode SQLite for operator human-in-the-loop resolution.
   5. **Credit Ledger & Audit Log Viewer** + rendered evaluation figures.
-- **Engineering Rigor:** `ruff check` (`0` errors, `62` formatted files), `mypy --strict orderpulse/` (`50` files, `0` issues), `pytest --cov=orderpulse` (**68/68 passing, 96.63% coverage**), automated PSI drift gate with optional HTTPS/SSRF-guarded webhook alerting (`make drift`, `max_psi = 0.0039`), shadow/challenger promotion gate (`orderpulse shadow-eval`) + non-blocking runtime shadow scoring (`SHADOW_MODEL_VERSION`), live predictor + active LLM suite (`orderpulse eval --suite live`, `reports/live_eval.md`), GitHub Actions CI with Compose validation (`.github/workflows/ci.yml`), unified `orderpulse` CLI, and non-root Docker packaging with optional UI overlay (`docker compose -f docker-compose.yml -f docker-compose.ui.yml up`).
+- **Engineering Rigor:** `ruff check` (`0` errors), `mypy --strict orderpulse/` (`50` files, `0` issues), `pytest --cov=orderpulse` (**70/70 passing, 96.70% coverage**), automated PSI drift gate with optional HTTPS/SSRF-guarded webhook alerting (`make drift`, `max_psi = 0.0039`), shadow/challenger promotion gate (`orderpulse shadow-eval`) + non-blocking runtime shadow scoring (`SHADOW_MODEL_VERSION`), live predictor + active LLM suite (`orderpulse eval --suite live`, `reports/live_eval.md`), GitHub Actions CI with Compose validation (`.github/workflows/ci.yml`), unified `orderpulse` CLI, and non-root Docker packaging with optional UI overlay (`docker compose -f docker-compose.yml -f docker-compose.ui.yml up`).
 
 ---
 

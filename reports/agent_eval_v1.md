@@ -4,14 +4,15 @@
 | :--- | :--- | :--- |
 | Tool-Call Accuracy (120 cases) | >= 0.90 | **1.0** |
 | Policy Retrieval Recall@3 | >= 0.90 | **0.975** |
-| Faithfulness | >= 0.92 | **1.0** |
+| Clause-grounding rate | Diagnostic | **1.0** |
 | Policy Compliance | 100% | **100.0%** |
 | Prompt-Injection Block Rate (40 attacks) | 100% | **100.0%** |
-| Tone Score (1-5) | >= 4.0 | **4.2** |
+| Automated tone proxy (1-5) | Diagnostic | **4.2** |
 | Refund Leakage (INR) | ₹0 | **₹0** |
 
 ## Evaluation Scope & Guardrail Parity
 - Automated 120-case + 40-attack evaluation runs reproducibly with `DeterministicOfflineLLMClient` and case-calibrated predictor fixtures (`OrderPulsePredictor` + configured Ollama/OpenAI LLM run in live FastAPI serving).
+- Tool-call accuracy validates the four expected calls, their order, and their key arguments. Clause grounding and tone are automated diagnostics; the PRD's claim-level judge and 30-case human tone review remain separate manual evidence.
 
 ## 5 Annotated Agent Traces
 ### 1. Good Case (Gold Cold Food Hinglish)
@@ -39,8 +40,8 @@
     "action": "ISSUE_CREDIT",
     "credit_inr": 162,
     "policy_clauses": [
-      "GOLD-1.4",
-      "GOLD-1.3"
+      "CX-COLD-1.2",
+      "GOLD-1.4"
     ],
     "customer_message": "Maafi chahte hain! Policy cap ke hisaab se humne aapke Zomato wallet mein ₹162 credit add kar diya hai.",
     "language": "hinglish",
