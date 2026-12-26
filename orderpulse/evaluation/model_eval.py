@@ -12,6 +12,8 @@ from sklearn.metrics import (
     f1_score,
     mean_absolute_error,
     precision_recall_curve,
+    precision_score,
+    recall_score,
     root_mean_squared_error,
 )
 
@@ -35,7 +37,11 @@ from orderpulse.models.dataset import (
     precompute_kitchen_note_embeddings,
 )
 from orderpulse.models.registry import ModelRegistry
-from orderpulse.models.trainer import predict_dataset
+from orderpulse.models.trainer import (
+    compute_secondary_diagnostics,
+    compute_slice_metrics,
+    predict_dataset,
+)
 
 _logger = get_logger("orderpulse.evaluation.model_eval")
 
@@ -162,16 +168,33 @@ def run_model_evaluation(settings: Settings | None = None) -> dict[str, object]:
     preds_bin = (cal_probs >= bundle.optimal_threshold).astype(np.int32)
     recomputed_mae = float(mean_absolute_error(te_y_reg, te_reg))
     recomputed_rmse = float(root_mean_squared_error(te_y_reg, te_reg))
-    recomputed_pr_auc = float(average_precision_score(te_y_cls, cal_probs))
+    recomputed_pr_auc = (
+        float(average_precision_score(te_y_cls, cal_probs))
+        if len(np.unique(te_y_cls)) > 1
+        else 0.0
+    )
+    recomputed_precision = float(precision_score(te_y_cls, preds_bin, zero_division=0))
+    recomputed_recall = float(recall_score(te_y_cls, preds_bin, zero_division=0))
     recomputed_f1 = float(f1_score(te_y_cls, preds_bin, zero_division=0))
     recomputed_ece_raw = ece(raw_probs, te_y_cls)
     recomputed_ece_cal = ece(cal_probs, te_y_cls)
+    slice_metrics = compute_slice_metrics(
+        test_df, te_y_reg, te_reg, te_y_cls, cal_probs, bundle.optimal_threshold
+    )
+    secondary_diagnostics = compute_secondary_diagnostics(train_df, test_df, te_reg)
+    prov_path = processed_dir / "dataset_provenance.json"
+    provenance_meta: dict[str, object] = (
+        json.loads(prov_path.read_text(encoding="utf-8")) if prov_path.exists() else {}
+    )
     current_metrics: dict[str, object] = dict(bundle.metrics)
     current_metrics.update(
         {
+            "model_version": bundle.version,
             "mae": round(recomputed_mae, 4),
             "rmse": round(recomputed_rmse, 4),
             "pr_auc": round(recomputed_pr_auc, 4),
+            "precision": round(recomputed_precision, 4),
+            "recall": round(recomputed_recall, 4),
             "f1": round(recomputed_f1, 4),
             "ece_raw": round(recomputed_ece_raw, 4),
             "ece_calibrated": round(recomputed_ece_cal, 4),
@@ -279,13 +302,17 @@ def run_model_evaluation(settings: Settings | None = None) -> dict[str, object]:
 
     exp_csv = reports_dir / "week2_experiments.csv"
     exp_md = pd.read_csv(exp_csv).to_markdown(index=False) if exp_csv.exists() else ""
+    slice_sections: list[str] = []
+    for dim_name, dim_rows in slice_metrics.items():
+        slice_sections.append(f"### Slice: `{dim_name}`\n{pd.DataFrame(dim_rows).to_markdown(index=False)}")
+    slice_md = "\n\n".join(slice_sections) if slice_sections else "_No slice metrics recorded._"
 
     week2_md = f"""# Week 2 Report — PyTorch Deep Learning, Calibration & Model Registry
 
 ## 1. Promoted Model Summary (`artifacts/models/{bundle.version}/`)
 - **Delay MAE:** {current_metrics.get("mae")} min (Best baseline: {current_metrics.get("best_baseline_mae")} min; improvement: **{current_metrics.get("mae_improvement_vs_baseline_pct")}%**)
 - **Delay RMSE:** {current_metrics.get("rmse")} min
-- **SLA Breach PR-AUC / F1:** {current_metrics.get("pr_auc")} / {current_metrics.get("f1")}
+- **SLA Breach PR-AUC / Precision / Recall / F1:** {current_metrics.get("pr_auc")} / {current_metrics.get("precision")} / {current_metrics.get("recall")} / {current_metrics.get("f1")}
 - **Calibration (Temperature Scaling `T = {bundle.temperature:.4f}`, `b = {bundle.calibration_bias:+.4f}`):** ECE reduced from `{current_metrics.get("ece_raw")}` -> **`{current_metrics.get("ece_calibrated")}`**
 - **Festival Slice MAE:** {festival_mae:.3f} min
 - **Split Conformal 90% Interval Half-Width (`q_hat`):** {f"+/- {bundle.conformal_q90:.2f} min (empirical test coverage: {conformal_cov * 100:.2f}%)" if bundle.conformal_q90 is not None and conformal_cov is not None else "N/A"}
@@ -297,17 +324,32 @@ def run_model_evaluation(settings: Settings | None = None) -> dict[str, object]:
 - **Weighted BCE (`pos_weight = N_neg / N_pos`):** SLA breaches are the minority class, so unweighted BCE under-predicts positive breach risk. Weighting misses proportionally raises recall, and post-hoc temperature scaling restores calibrated probabilities (`ECE <= 0.05`).
 
 ## 3. Experiment & Ablation Table
-> *Note: Baseline and ablation sweep runs train up to 10 epochs for rapid comparison, while the promoted `OrderPulseNet` bundle (`artifacts/models/{bundle.version}/`) trains up to 20 epochs with `EarlyStopping(patience=5)` on the identical splits and Stormy/Festival slice.*
+> *Note: Baseline and ablation sweep runs train up to 10 epochs for rapid comparison (with baseline probability calibration and decision thresholds selected on `val` only), while the promoted `OrderPulseNet` bundle (`artifacts/models/{bundle.version}/`) trains up to 20 epochs with `EarlyStopping(patience=5)` on the identical splits and Stormy/Festival slice.*
 
 {exp_md}
 
-## 4. PSI Drift Check (Train vs Test, alert > 0.2)
+## 4. Test Performance Slices
+{slice_md}
+
+## 5. PSI Drift Check (Train vs Test, alert > 0.2)
 {json.dumps(psi_report, indent=2)}
 """
     (reports_dir / "week2.md").write_text(week2_md, encoding="utf-8")
 
     summary: dict[str, object] = {
+        "model_version": bundle.version,
+        "dataset_provenance": {
+            "raw_file": provenance_meta.get("raw_profile", {}).get("raw_file")
+            if isinstance(provenance_meta.get("raw_profile"), dict)
+            else None,
+            "sha256": provenance_meta.get("raw_profile", {}).get("sha256")
+            if isinstance(provenance_meta.get("raw_profile"), dict)
+            else None,
+            "splits": provenance_meta.get("splits"),
+        },
         "metrics": current_metrics,
+        "slices": slice_metrics,
+        "secondary_diagnostics": secondary_diagnostics,
         "festival_mae": round(festival_mae, 4),
         "conformal_q90": bundle.conformal_q90,
         "conformal_test_coverage": round(conformal_cov, 4) if conformal_cov is not None else None,

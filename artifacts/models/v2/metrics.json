@@ -1,0 +1,59 @@
+{
+  "model_version": "v2",
+  "dataset_sha256": "d293b6fc7157aef30fb34301216a3432ec895d407ce2ea9edddf942b416cdde1",
+  "mae": 4.0491,
+  "rmse": 5.1651,
+  "pr_auc": 0.4956,
+  "precision": 0.3038,
+  "recall": 0.6575,
+  "f1": 0.4156,
+  "ece_raw": 0.0399,
+  "ece_calibrated": 0.0024,
+  "stormy_festival_mae": 3.9044,
+  "best_baseline_name": "baseline_lightgbm",
+  "best_baseline_mae": 3.5651,
+  "mae_improvement_vs_baseline_pct": -13.58,
+  "tau_star": 0.13,
+  "test_savings_per_1k_inr": 235.61,
+  "test_baseline_cost_1k_inr": 1047.42,
+  "conformal_q90_min": 8.101,
+  "conformal_test_coverage_90": 0.8935,
+  "splits": {
+    "train": {
+      "rows": 27995,
+      "share_pct": 69.38,
+      "date_min": "2022-02-11",
+      "date_max": "2022-03-24",
+      "unique_dates": 31,
+      "sla_breach_count": 361,
+      "sla_breach_rate_pct": 1.29,
+      "mean_actual_min": 26.255,
+      "mean_promised_eta_min": 41.187,
+      "mean_delay_min": -14.932
+    },
+    "val": {
+      "rows": 5737,
+      "share_pct": 14.22,
+      "date_min": "2022-03-25",
+      "date_max": "2022-03-30",
+      "unique_dates": 6,
+      "sla_breach_count": 91,
+      "sla_breach_rate_pct": 1.586,
+      "mean_actual_min": 26.281,
+      "mean_promised_eta_min": 41.522,
+      "mean_delay_min": -15.241
+    },
+    "test": {
+      "rows": 6621,
+      "share_pct": 16.41,
+      "date_min": "2022-03-31",
+      "date_max": "2022-04-06",
+      "unique_dates": 7,
+      "sla_breach_count": 73,
+      "sla_breach_rate_pct": 1.103,
+      "mean_actual_min": 26.584,
+      "mean_promised_eta_min": 42.792,
+      "mean_delay_min": -16.208
+    }
+  }
+}
