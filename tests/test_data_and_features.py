@@ -522,12 +522,12 @@ def test_feature_provenance_partition_and_fit_invariance(sample_raw_csv: Path) -
     assert set(CHECKOUT_CATEGORICAL_FEATURE_COLS).isdisjoint(
         set(LIVE_ORDER_CATEGORICAL_FEATURE_COLS)
     )
-    assert set(CHECKOUT_CATEGORICAL_FEATURE_COLS) | set(
-        LIVE_ORDER_CATEGORICAL_FEATURE_COLS
-    ) == set(CATEGORICAL_FEATURE_COLS)
-    assert (
-        set(DENSE_FEATURE_COLS) | set(CATEGORICAL_FEATURE_COLS)
-    ).isdisjoint(set(FORBIDDEN_POST_OUTCOME_COLS))
+    assert set(CHECKOUT_CATEGORICAL_FEATURE_COLS) | set(LIVE_ORDER_CATEGORICAL_FEATURE_COLS) == set(
+        CATEGORICAL_FEATURE_COLS
+    )
+    assert (set(DENSE_FEATURE_COLS) | set(CATEGORICAL_FEATURE_COLS)).isdisjoint(
+        set(FORBIDDEN_POST_OUTCOME_COLS)
+    )
     for col in (*DENSE_FEATURE_COLS, *CATEGORICAL_FEATURE_COLS, "kitchen_note"):
         assert col in FEATURE_PROVENANCE
 

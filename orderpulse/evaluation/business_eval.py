@@ -61,7 +61,12 @@ def compute_business_cost_metrics(
     n_on_time = int(len(y) - n_breach)
 
     cost_1k, base_1k, savings_1k = evaluate_cost_at_threshold(
-        p, y, threshold=threshold, c_reactive=c_reactive, c_proactive=c_proactive, c_false_alarm=c_false_alarm
+        p,
+        y,
+        threshold=threshold,
+        c_reactive=c_reactive,
+        c_proactive=c_proactive,
+        c_false_alarm=c_false_alarm,
     )
     savings_pct = (savings_1k / base_1k * 100.0) if base_1k > 0.0 else 0.0
 
@@ -70,7 +75,12 @@ def compute_business_cost_metrics(
     for label, mult in (("minus_30_pct", 0.7), ("base", 1.0), ("plus_30_pct", 1.3)):
         cr = round(c_reactive * mult, 2)
         c_opt, c_base, c_sav = evaluate_cost_at_threshold(
-            p, y, threshold=threshold, c_reactive=cr, c_proactive=c_proactive, c_false_alarm=c_false_alarm
+            p,
+            y,
+            threshold=threshold,
+            c_reactive=cr,
+            c_proactive=c_proactive,
+            c_false_alarm=c_false_alarm,
         )
         pct = (c_sav / c_base * 100.0) if c_base > 0.0 else 0.0
         sensitivity.append(
@@ -260,7 +270,7 @@ def _render_business_markdown(report: dict[str, object]) -> str:
 | OrderPulse Cost / 1,000 Orders | Lower is better | **₹{cost["orderpulse_cost_per_1k_inr"]:,.2f}** | — |
 | Estimated Cost Reduction | `>= 20.0%` | **{cost["savings_pct"]:.2f}%** (`₹{cost["savings_per_1k_inr"]:,.2f}` / 1k) | {"MET" if target_met else "MISSED"} |
 | Proactive Notification Rate (Recall on Breaches) | Diagnostic | **{float(str(cost["proactive_notification_rate"])) * 100:.2f}%** (`{cost["tp"]}/{cost["n_breaches"]}`) | — |
-| False Notification Rate (FPR on On-Time Orders) | Lower is better | **{float(str(cost["false_notification_rate"])) * 100:.2f}%** (`{cost["fp"]}/{int(cost["n_orders"]) - int(cost["n_breaches"])}`) | — |
+| False Notification Rate (FPR on On-Time Orders) | Lower is better | **{float(str(cost["false_notification_rate"])) * 100:.2f}%** (`{cost["fp"]}/{to_int(cost["n_orders"]) - to_int(cost["n_breaches"])}`) | — |
 | Policy Compliance (held-out agent audit, n={audit["n_orders_checked"]}) | `100%` | **{float(str(audit["policy_compliance"])) * 100:.1f}%** | {"MET" if float(str(audit["policy_compliance"])) == 1.0 else "MISSED"} |
 | Refund Leakage (INR) | `₹0` | **₹{audit["refund_leakage_inr"]}** | {"MET" if int(str(audit["refund_leakage_inr"])) == 0 else "MISSED"} |
 | Correct Escalation Rate (High-Value > ₹2,500) | `100%` | **{esc_txt}** | — |
@@ -324,15 +334,13 @@ def run_business_evaluation(
         tickets_df = pd.read_parquet(tickets_path, columns=["order_id"])
         test_oids = set(test_df["order_id"].astype(str))
         test_tickets = int(tickets_df["order_id"].astype(str).isin(test_oids).sum())
+    splits_obj = prov_raw.get("splits")
     test_split_meta = (
-        cast(dict[str, object], prov_raw["splits"].get("test", {}))
-        if isinstance(prov_raw.get("splits"), dict)
-        else {}
+        cast(dict[str, object], splits_obj.get("test", {})) if isinstance(splits_obj, dict) else {}
     )
+    raw_prof_obj = prov_raw.get("raw_profile")
     sha256 = (
-        str(prov_raw["raw_profile"].get("sha256", "unknown"))
-        if isinstance(prov_raw.get("raw_profile"), dict)
-        else "unknown"
+        str(raw_prof_obj.get("sha256", "unknown")) if isinstance(raw_prof_obj, dict) else "unknown"
     )
 
     report: dict[str, object] = {

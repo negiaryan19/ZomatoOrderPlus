@@ -84,11 +84,27 @@ def read_recent_jsonl(path: Path, limit: int = 100) -> list[dict[str, object]]:
 def load_eval_reports(reports_dir: Path) -> dict[str, dict[str, object]]:
     """Load saved JSON evaluation reports from ``reports/`` if present."""
     loaded: dict[str, dict[str, object]] = {}
-    for name in ("model_eval", "rag_eval", "agent_eval", "drift_report", "live_eval"):
+    for name in (
+        "model_eval",
+        "rag_eval",
+        "agent_eval",
+        "drift_report",
+        "live_eval",
+        "business_cost_eval",
+        "dataset_provenance",
+    ):
         p = reports_dir / f"{name}.json"
         if p.exists():
             loaded[name] = cast(dict[str, object], json.loads(p.read_text(encoding="utf-8")))
     return loaded
+
+
+def load_experiments_table(reports_dir: Path) -> pd.DataFrame:
+    """Load ``reports/week2_experiments.csv`` when available."""
+    csv_path = reports_dir / "week2_experiments.csv"
+    if not csv_path.exists():
+        return pd.DataFrame()
+    return pd.read_csv(csv_path)
 
 
 def parse_sse_resolution_events(

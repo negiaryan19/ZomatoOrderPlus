@@ -265,7 +265,9 @@ def load_raw_orders_with_profile(path: Path) -> tuple[pd.DataFrame, dict[str, ob
 
     # Record nulls remaining on valid timestamp/coordinate rows prior to default imputation
     post_filter_nulls = {
-        "rider_age": int(pd.to_numeric(cleaned["Delivery_person_Age"], errors="coerce").isna().sum()),
+        "rider_age": int(
+            pd.to_numeric(cleaned["Delivery_person_Age"], errors="coerce").isna().sum()
+        ),
         "rider_rating": int(
             pd.to_numeric(cleaned["Delivery_person_Ratings"], errors="coerce").isna().sum()
         ),

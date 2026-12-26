@@ -409,9 +409,7 @@ def compute_slice_metrics(
             pc = cal_probs[mask]
             pb = preds_bin[mask]
             pr_val = (
-                round(float(average_precision_score(yc, pc)), 4)
-                if len(np.unique(yc)) > 1
-                else None
+                round(float(average_precision_score(yc, pc)), 4) if len(np.unique(yc)) > 1 else None
             )
             rows.append(
                 {
@@ -568,7 +566,9 @@ def _train_tabular_baselines(
             tau_star = 0.5
         preds_bin = (te_cal >= tau_star).astype(np.int32)
         pr_auc = (
-            float(average_precision_score(y_te_cls, te_cal)) if len(np.unique(y_te_cls)) > 1 else 0.0
+            float(average_precision_score(y_te_cls, te_cal))
+            if len(np.unique(y_te_cls)) > 1
+            else 0.0
         )
         sf_mae = float(
             mean_absolute_error(y_te_reg[sf_mask], pred_reg[sf_mask])
@@ -825,7 +825,13 @@ def run_training_pipeline(settings: Settings | None = None) -> dict[str, object]
     _, co_val_logits, _, co_val_y_cls = predict_dataset(co_model, co_val_loader)
     co_te_reg, co_te_logits, co_te_y_reg, co_te_y_cls = predict_dataset(co_model, co_test_loader)
     co_res = _evaluate_predictions(
-        co_val_logits, co_val_y_cls, co_te_reg, co_te_logits, co_te_y_reg, co_te_y_cls, stormy_fest_mask
+        co_val_logits,
+        co_val_y_cls,
+        co_te_reg,
+        co_te_logits,
+        co_te_y_reg,
+        co_te_y_cls,
+        stormy_fest_mask,
     )
     experiments.append(
         {

@@ -169,9 +169,7 @@ def run_model_evaluation(settings: Settings | None = None) -> dict[str, object]:
     recomputed_mae = float(mean_absolute_error(te_y_reg, te_reg))
     recomputed_rmse = float(root_mean_squared_error(te_y_reg, te_reg))
     recomputed_pr_auc = (
-        float(average_precision_score(te_y_cls, cal_probs))
-        if len(np.unique(te_y_cls)) > 1
-        else 0.0
+        float(average_precision_score(te_y_cls, cal_probs)) if len(np.unique(te_y_cls)) > 1 else 0.0
     )
     recomputed_precision = float(precision_score(te_y_cls, preds_bin, zero_division=0))
     recomputed_recall = float(recall_score(te_y_cls, preds_bin, zero_division=0))
@@ -304,7 +302,9 @@ def run_model_evaluation(settings: Settings | None = None) -> dict[str, object]:
     exp_md = pd.read_csv(exp_csv).to_markdown(index=False) if exp_csv.exists() else ""
     slice_sections: list[str] = []
     for dim_name, dim_rows in slice_metrics.items():
-        slice_sections.append(f"### Slice: `{dim_name}`\n{pd.DataFrame(dim_rows).to_markdown(index=False)}")
+        slice_sections.append(
+            f"### Slice: `{dim_name}`\n{pd.DataFrame(dim_rows).to_markdown(index=False)}"
+        )
     slice_md = "\n\n".join(slice_sections) if slice_sections else "_No slice metrics recorded._"
 
     week2_md = f"""# Week 2 Report — PyTorch Deep Learning, Calibration & Model Registry
@@ -336,15 +336,13 @@ def run_model_evaluation(settings: Settings | None = None) -> dict[str, object]:
 """
     (reports_dir / "week2.md").write_text(week2_md, encoding="utf-8")
 
+    raw_prof_obj = provenance_meta.get("raw_profile")
+    raw_prof: dict[str, object] = raw_prof_obj if isinstance(raw_prof_obj, dict) else {}
     summary: dict[str, object] = {
         "model_version": bundle.version,
         "dataset_provenance": {
-            "raw_file": provenance_meta.get("raw_profile", {}).get("raw_file")
-            if isinstance(provenance_meta.get("raw_profile"), dict)
-            else None,
-            "sha256": provenance_meta.get("raw_profile", {}).get("sha256")
-            if isinstance(provenance_meta.get("raw_profile"), dict)
-            else None,
+            "raw_file": raw_prof.get("raw_file"),
+            "sha256": raw_prof.get("sha256"),
             "splits": provenance_meta.get("splits"),
         },
         "metrics": current_metrics,

@@ -718,11 +718,8 @@ def _write_week1_report(
 ) -> Path:
     """Persist refreshed ``reports/week1.md`` summarizing provenance, memory reduction, and anti-leakage checks."""
     reports_dir.mkdir(parents=True, exist_ok=True)
-    raw_info = (
-        provenance.get("raw_profile", {})
-        if isinstance(provenance, dict) and isinstance(provenance.get("raw_profile"), dict)
-        else {}
-    )
+    raw_profile_obj = provenance.get("raw_profile") if isinstance(provenance, dict) else None
+    raw_info: dict[str, object] = raw_profile_obj if isinstance(raw_profile_obj, dict) else {}
     sha_short = str(raw_info.get("sha256", "unknown"))[:16]
     date_min = str(raw_info.get("date_min", "unknown"))
     date_max = str(raw_info.get("date_max", "unknown"))
