@@ -65,7 +65,7 @@ Phase 2 verification: `ruff check` (`0` errors), `ruff format --check` (`70` fil
 - **Concurrency & Idempotency:** Scoped `(operation_scope, idempotency_key)` leases + canonical request fingerprints + single-transaction commit across ledger/escalation, idempotency, financial audit, outbox, notifications, and background jobs.
 - **Durable Jobs & Notifications:** Transactional outbox publisher (`orderpulse outbox`) + Redis Streams worker (`orderpulse worker`) with `queued`/`running`/`retrying`/`succeeded`/`failed` states, lease recovery, DLQ retry, and `local_recording` adapter (sends NO real customer messages).
 - **Observability & Ops:** `/v1/health/live`, `/v1/health/ready`, operator-authenticated `/v1/ops/{status,jobs,jobs/{id}/retry,notifications}`, low-cardinality Prometheus metrics, [prometheus_alerts.yml](ops/prometheus_alerts.yml), and 7th dashboard tab `"Phase 3: Production Ops"`.
-- **Verified (Real PostgreSQL 17.12 + Redis 8.12.2):** `86/86` tests passed (`86.61%` coverage), `ruff`/`mypy --strict` (`66` files) clean, migrations `001→002→003` (`agent_feedback`), `2` APIs + `1` outbox + `2` workers load test `0%` errors (`P95 2.42 ms` risk seq, `241.54 ms` distinct offline agent, `42.81 ms` replay, `67/67` drained, `0` invariant violations), and all 3 Compose configs validated (`base`, `ui`, `deploy/docker-compose.staging.yml`).
+- **Verified (Real PostgreSQL 17.12 + Redis 8.12.2 + Docker Compose):** **`88/88` tests passed (`0` skipped, `86.89%` coverage)**, `ruff`/`mypy --strict` (`66` files) clean, migrations `001→002→003` (`agent_feedback`), `2`-API + outbox + `2`-worker containerized load test (`0%` errors, risk seq P95 `5.31 ms`, distinct offline agent P95 `427.10 ms`, replay P95 `52.96 ms`, drain `0.513 s`, `0` invariant violations), and all 4 Compose configs validated (`base`, `ui`, `deploy/docker-compose.staging.yml`, `verify`). Full report: [Docker Runtime Verification](reports/docker_runtime_verification.md) (*macOS note: use the image's baked-in `/app/data/policies/` rather than host-mounting from an iCloud-synced `~/Desktop` folder, which can trigger VirtioFS `Errno 5` errors*).
 - **Operational Completion:** Operator-authenticated `/v1/ops/audit` & `POST/GET /v1/ops/feedback` (PII-masked, persisted in SQLite & PostgreSQL), live Drift/Shadow monitoring in `"Phase 3: Production Ops"` tab, and `PYTHONPATH=.` portable `Makefile` dashboard launch.
 
 ```bash
@@ -85,7 +85,7 @@ orderpulse worker
 
 ## Presentation & Demo Materials
 
-- [Project Completion Audit](reports/project_completion_audit.md) · [Project Completion Report](reports/project_completion_report.md) · [Deployment Verification](reports/deployment_verification.md) · [Staging & Release Guide](docs/deployment/staging_and_release.md)
+- [Docker Runtime Verification](reports/docker_runtime_verification.md) · [Final Verification Checklist](reports/final_verification_checklist.md) · [Project Completion Audit](reports/project_completion_audit.md) · [Project Completion Report](reports/project_completion_report.md) · [Deployment Verification](reports/deployment_verification.md) · [Staging & Release Guide](docs/deployment/staging_and_release.md)
 
 - [Phase 3 Audit](reports/phase3_audit.md) · [Phase 3 Production Reliability](reports/phase3_production_reliability.md) · [Recovery Test](reports/phase3_recovery_test.md) · [Load Test](reports/phase3_load_test.md)
 
