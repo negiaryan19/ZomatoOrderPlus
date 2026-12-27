@@ -89,7 +89,22 @@ class Settings(BaseSettings):
     api_customer_tokens: dict[str, str] = Field(default_factory=dict)
     trusted_api_base: str = "http://127.0.0.1:8000"
     allow_synthetic_orders: bool = False
-    ledger_backend: Literal["sqlite", "jsonl"] = "sqlite"
+    ledger_backend: Literal["sqlite", "postgres", "jsonl"] = "sqlite"
+    database_url: str = ""
+    db_pool_min_size: int = Field(default=1, ge=1, le=20)
+    db_pool_max_size: int = Field(default=10, ge=1, le=100)
+    db_connect_timeout_seconds: float = Field(default=5.0, gt=0.1, le=30.0)
+    db_statement_timeout_ms: int = Field(default=5000, ge=100, le=60000)
+    idempotency_lease_seconds: int = Field(default=30, ge=5, le=300)
+    redis_url: str = ""
+    job_stream_name: str = "orderpulse:jobs"
+    job_consumer_group: str = "orderpulse-workers"
+    job_max_attempts: int = Field(default=5, ge=1, le=20)
+    job_lease_seconds: int = Field(default=30, ge=5, le=300)
+    job_execution_timeout_seconds: int = Field(default=15, ge=1, le=120)
+    outbox_poll_interval_seconds: float = Field(default=0.5, gt=0.05, le=30.0)
+    outbox_batch_size: int = Field(default=50, ge=1, le=500)
+    notification_adapter: Literal["local_recording", "disabled"] = "local_recording"
     app_env: str = "development"
     log_level: str = "INFO"
 
@@ -103,6 +118,10 @@ class Settings(BaseSettings):
                 raise ValueError(
                     "Production mode requires a non-default api_auth_token or api_customer_tokens."
                 )
+        if self.ledger_backend == "postgres" and not self.database_url.strip():
+            raise ValueError("ledger_backend='postgres' requires DATABASE_URL to be configured.")
+        if self.db_pool_min_size > self.db_pool_max_size:
+            raise ValueError("db_pool_min_size cannot exceed db_pool_max_size.")
         return self
 
     def resolve_path(self, path: Path) -> Path:
