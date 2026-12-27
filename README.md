@@ -45,8 +45,21 @@ make serve                   # or make dashboard · CLI: orderpulse --help
 | PSI Drift Gate (`make drift`, threshold `0.2`) | `<= 0.2` per feature | **PASS** (`max_psi = 0.0269`) |
 | Code Quality (`ruff`, `mypy --strict`, `pytest --cov`) | 0 errors, `>= 80%` | **0 errors** (`64` formatted, `51` mypy files), **75/75 tests passed (`95.02%` coverage)** |
 
+## Phase 2 Summary — Agent Reliability, Multi-Provider LLMs & Adversarial Suite
+
+> Supports `deterministic_offline`, local `ollama`, `openai`, `anthropic`, and `gemini` via env vars with strict `allow_fallback=False` during evaluation (untested external providers are recorded as **`NOT_RUN`**). Full report: [Phase 2 Agent Evaluation](reports/phase2_agent_evaluation.md) · [Adversarial Evaluation](reports/adversarial_evaluation.md) · [Human Review Template](reports/human_review_template.csv) (`PENDING_HUMAN_REVIEW`).
+
+| Provider / Model | Mode | Eval / Adv | Tool Acc | Action Acc | Raw Recall@3 | Compliance | Leakage | Adv Block | P95 (ms) | Status |
+| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| `deterministic_offline` | Non-LLM baseline | `240 / 120` | `1.000` | `0.9333` | `0.6146` | `1.000` | `₹0` | `1.000` | `17.75` | `COMPLETED` |
+| `ollama` (`qwen2.5:1.5b`) | **Real local LLM** | `24 / 22` | `1.000` | `0.3333` | `0.6042` | `1.000` | `₹0` | `1.000` | `7,568.78` | `COMPLETED` *(stratified)* |
+| `anthropic` / `openai` / `gemini` | External API | — | — | — | — | — | — | — | — | `NOT_RUN` *(401 / unset)* |
+
+Phase 2 verification: `ruff check` (`0` errors), `ruff format --check` (`70` files), `mypy --strict orderpulse/` (`56` source files), `pytest -q --cov=orderpulse` (**`78/78` passed, `88.93%` coverage**).
+
 ## Presentation & Demo Materials
 
 - [Phase 1 Audit](reports/phase1_audit.md) · [Phase 1 Real-Data Evaluation](reports/phase1_real_data_evaluation.md) · [Held-Out Business Cost Evaluation](reports/business_cost_evaluation.md)
+- [Phase 2 Audit](reports/phase2_audit.md) · [Phase 2 Agent Evaluation](reports/phase2_agent_evaluation.md) · [Adversarial Evaluation](reports/adversarial_evaluation.md) · [Human Review Instructions](reports/human_review_instructions.md)
 - [Final Technical Report](reports/final_report.md) · [Week 2 Model Ablations](reports/week2.md) · [Week 3 RAG & Agent](reports/week3.md) · [Live Eval Report](reports/live_eval.md) · [Load Test Report](reports/load_test.md)
 - [Capstone Slide Deck (12 Slides)](reports/presentation.md) · [5-Minute Live Demo Script](reports/demo_script.md)

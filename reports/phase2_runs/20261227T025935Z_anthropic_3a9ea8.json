@@ -1,0 +1,23 @@
+{
+  "run_id": "20261227T025935Z_anthropic_3a9ea8",
+  "timestamp_utc": "2026-12-27T02:59:35.162491+00:00",
+  "provider": "anthropic",
+  "model_version": "claude-3-5-haiku-latest",
+  "execution_mode": "NOT_RUN",
+  "status": "NOT_RUN",
+  "prompt_version": "SYSTEM_PROMPT_V1:e575e3472724",
+  "policy_corpus_version": "policies:26e22b93832b",
+  "eval_dataset_version": "phase2-v2.0:100c7a872d3b",
+  "git_commit_sha": "9650fa6",
+  "metrics": {},
+  "latency": {},
+  "token_usage": {},
+  "adversarial_summary": {},
+  "failed_cases": [],
+  "guardrail_events": {},
+  "sample_traces": [],
+  "judge_info": {
+    "status": "NOT RUN"
+  },
+  "notes": "ANTHROPIC_API_KEY present in shell env but live probe returned HTTP 401 Unauthorized; stopped without retrying."
+}

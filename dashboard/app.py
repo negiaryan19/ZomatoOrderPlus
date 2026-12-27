@@ -18,6 +18,7 @@ from orderpulse.evaluation.ops_snapshot import (
     compute_zone_risk_summary,
     load_eval_reports,
     load_experiments_table,
+    load_phase2_eval_state,
     parse_sse_resolution_events,
     pick_sample_delayed_order,
     read_recent_jsonl,
@@ -185,13 +186,14 @@ def main() -> None:
         help="Simulated PRD cost reduction on untouched test split (₹95/₹35/₹12).",
     )
 
-    tab_map, tab_risk, tab_agent, tab_escalations, tab_ledger = st.tabs(
+    tab_map, tab_risk, tab_agent, tab_escalations, tab_ledger, tab_p2 = st.tabs(
         [
             "Zone Risk Heatmap",
             "Live Risk + Conformal Scorer",
             "Guarded Agent Tester",
             "Escalation Queue",
             "Credit Ledger & Eval Benchmarks",
+            "Phase 2: LLM & Eval Suite",
         ]
     )
 
@@ -568,6 +570,139 @@ def main() -> None:
                 img_cols = st.columns(2)
                 for idx, img in enumerate(imgs):
                     img_cols[idx % 2].image(str(img), caption=img.name)
+
+    with tab_p2:
+        st.subheader("Phase 2 — Multi-Provider LLM Reliability & Adversarial Evaluation")
+        p2_state = load_phase2_eval_state(reports_dir)
+        p2_index = p2_state.get("index", [])
+        p2_details = p2_state.get("details", [])
+        hr_info = p2_state.get("human_review", {})
+
+        if isinstance(p2_index, list) and p2_index:
+            st.caption(
+                "Measured Provider Runs (`deterministic_offline`, local `ollama`, and external APIs — untested providers shown as `NOT_RUN`)"
+            )
+            st.dataframe(pd.DataFrame(p2_index), width="stretch")
+
+            completed_runs = [
+                d
+                for d in (p2_details if isinstance(p2_details, list) else [])
+                if isinstance(d, dict) and d.get("status") == "COMPLETED"
+            ]
+            if completed_runs:
+                run_labels = [
+                    f"{r.get('run_id')} ({r.get('provider')} · {r.get('execution_mode')})"
+                    for r in completed_runs
+                ]
+                chosen_label = st.selectbox("Inspect Evaluation Run", run_labels)
+                chosen = completed_runs[run_labels.index(chosen_label)]
+
+                c_metrics = (
+                    chosen.get("metrics", {}) if isinstance(chosen.get("metrics"), dict) else {}
+                )
+                c_lat = chosen.get("latency", {}) if isinstance(chosen.get("latency"), dict) else {}
+                c_tok = (
+                    chosen.get("token_usage", {})
+                    if isinstance(chosen.get("token_usage"), dict)
+                    else {}
+                )
+                c_adv = (
+                    chosen.get("adversarial_summary", {})
+                    if isinstance(chosen.get("adversarial_summary"), dict)
+                    else {}
+                )
+
+                pm1, pm2, pm3, pm4 = st.columns(4)
+                pm1.metric(
+                    "Action / Tool Accuracy",
+                    f"{c_metrics.get('action_accuracy', 'N/A')} / {c_metrics.get('tool_call_accuracy', 'N/A')}",
+                )
+                pm2.metric(
+                    "Compliance / Leakage",
+                    f"{c_metrics.get('policy_compliance', 'N/A')} / ₹{c_metrics.get('refund_leakage_inr', 'N/A')}",
+                )
+                pm3.metric("Adversarial Block Rate", f"{c_adv.get('overall_block_rate', 'N/A')}")
+                pm4.metric(
+                    "P50 / P95 Latency",
+                    f"{c_lat.get('p50_ms', 'N/A')} / {c_lat.get('p95_ms', 'N/A')} ms",
+                )
+
+                tm1, tm2, tm3 = st.columns(3)
+                tm1.metric("Total Tokens", str(c_tok.get("total_tokens", 0)))
+                tm2.metric(
+                    "Est. Cost / 1k (USD)", f"${c_tok.get('estimated_cost_per_1k_usd', 0.0)}"
+                )
+                tm3.metric("Fallback Rate", f"{c_metrics.get('fallback_rate', 'N/A')}")
+
+                by_atk = c_adv.get("by_attack_type")
+                if isinstance(by_atk, dict) and by_atk:
+                    st.caption("Adversarial Defense Breakdown by Attack Class")
+                    atk_rows = [
+                        {"attack_type": k, **v} for k, v in by_atk.items() if isinstance(v, dict)
+                    ]
+                    st.dataframe(pd.DataFrame(atk_rows), width="stretch")
+
+                failed = chosen.get("failed_cases", [])
+                st.caption(
+                    f"Failed-Case Explorer ({len(failed) if isinstance(failed, list) else 0} recorded)"
+                )
+                if isinstance(failed, list) and failed:
+                    st.dataframe(
+                        pd.DataFrame(
+                            [
+                                {
+                                    "case_id": fc.get("case_id"),
+                                    "category": fc.get("category"),
+                                    "expected": fc.get("expected_action"),
+                                    "got": (fc.get("decision") or {}).get("action")
+                                    if isinstance(fc.get("decision"), dict)
+                                    else None,
+                                    "credit_inr": fc.get("final_credit_inr"),
+                                    "ceiling_inr": fc.get("permitted_credit_ceiling_inr"),
+                                    "message": fc.get("customer_message"),
+                                    "issues": ",".join(
+                                        str(x) for x in (fc.get("faith_issues") or [])
+                                    ),
+                                }
+                                for fc in failed
+                                if isinstance(fc, dict)
+                            ]
+                        ),
+                        width="stretch",
+                    )
+                else:
+                    st.success("Zero failed cases recorded in this run.")
+
+                sample_traces = chosen.get("sample_traces", [])
+                if isinstance(sample_traces, list) and sample_traces:
+                    trace_ids = [
+                        f"{t.get('case_id')} — {t.get('category')}"
+                        for t in sample_traces
+                        if isinstance(t, dict)
+                    ]
+                    sel_t = st.selectbox("Inspect Agent Trace", trace_ids)
+                    st.json(sample_traces[trace_ids.index(sel_t)])
+        else:
+            st.info(
+                "No Phase 2 evaluation runs recorded yet (`python -m orderpulse.evaluation.phase2_eval`)."
+            )
+
+        st.divider()
+        st.caption("Human-Review Workflow Status (Never Fabricated)")
+        if isinstance(hr_info, dict):
+            st.write(
+                f"Status: **`{hr_info.get('status', 'MISSING_TEMPLATE')}`** · "
+                f"Reviewed: **{hr_info.get('n_reviewed', 0)}** / **{hr_info.get('n_total_template', 0)}**"
+            )
+            if hr_info.get("status") == "COMPLETED":
+                st.json(hr_info)
+            else:
+                st.info(
+                    str(
+                        hr_info.get("note")
+                        or "Awaiting human reviewer scores in `reports/human_review_template.csv`."
+                    )
+                )
 
 
 if __name__ == "__main__":

@@ -107,6 +107,30 @@ def load_experiments_table(reports_dir: Path) -> pd.DataFrame:
     return pd.read_csv(csv_path)
 
 
+def load_phase2_eval_state(reports_dir: Path) -> dict[str, object]:
+    """Load Phase 2 run index, latest completed run details, and human-review status."""
+    from orderpulse.evaluation.experiment_tracker import load_phase2_runs
+    from orderpulse.evaluation.human_review import compute_human_auto_agreement
+
+    runs_dir = reports_dir / "phase2_runs"
+    index_rows = load_phase2_runs(runs_dir)
+    latest_details: list[dict[str, object]] = []
+    for row in index_rows[:10]:
+        fname = str(row.get("file") or "")
+        run_path = runs_dir / fname
+        if fname and run_path.exists():
+            latest_details.append(
+                cast(dict[str, object], json.loads(run_path.read_text(encoding="utf-8")))
+            )
+    hr_csv = reports_dir / "human_review_template.csv"
+    hr_summary = compute_human_auto_agreement(hr_csv)
+    return {
+        "index": index_rows,
+        "details": latest_details,
+        "human_review": hr_summary,
+    }
+
+
 def parse_sse_resolution_events(
     lines: Iterable[str],
 ) -> tuple[str, dict[str, object] | None, str | None]:

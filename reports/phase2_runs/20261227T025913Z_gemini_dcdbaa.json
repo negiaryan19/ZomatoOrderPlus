@@ -1,0 +1,23 @@
+{
+  "run_id": "20261227T025913Z_gemini_dcdbaa",
+  "timestamp_utc": "2026-12-27T02:59:13.954578+00:00",
+  "provider": "gemini",
+  "model_version": "unconfigured",
+  "execution_mode": "NOT_RUN",
+  "status": "NOT_RUN",
+  "prompt_version": "SYSTEM_PROMPT_V1:e575e3472724",
+  "policy_corpus_version": "policies:26e22b93832b",
+  "eval_dataset_version": "phase2-v2.0:100c7a872d3b",
+  "git_commit_sha": "9650fa6",
+  "metrics": {},
+  "latency": {},
+  "token_usage": {},
+  "adversarial_summary": {},
+  "failed_cases": [],
+  "guardrail_events": {},
+  "sample_traces": [],
+  "judge_info": {
+    "status": "NOT RUN"
+  },
+  "notes": "GEMINI_API_KEY/GOOGLE_API_KEY is not configured."
+}
