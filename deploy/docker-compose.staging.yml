@@ -1,0 +1,114 @@
+# Staging deployment override layered on top of base docker-compose.yml.
+# Usage (after creating deploy/.env.staging from deploy/.env.staging.example):
+#   docker compose --env-file deploy/.env.staging \
+#     -f docker-compose.yml -f deploy/docker-compose.staging.yml up -d --build
+#
+# Security & reliability hardening:
+# - Requires explicit non-default credentials (no silent dev fallbacks).
+# - Does NOT expose PostgreSQL or Redis ports to the host.
+# - Sets APP_ENV=production so startup rejects default dev operator tokens.
+# - Enforces restart policies, bounded CPU/memory limits, and log rotation.
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+services:
+  postgres:
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER must be set}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
+      POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB must be set}
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 2G
+    logging: *default-logging
+
+  redis:
+    restart: unless-stopped
+    command:
+      [
+        "redis-server",
+        "--appendonly",
+        "yes",
+        "--requirepass",
+        "${REDIS_PASSWORD:?REDIS_PASSWORD must be set}",
+      ]
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD must be set}
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+    logging: *default-logging
+
+  orderpulse-migrate:
+    environment:
+      APP_ENV: production
+      LEDGER_BACKEND: postgres
+      DATABASE_URL: postgresql://${POSTGRES_USER:?POSTGRES_USER must be set}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@postgres:5432/${POSTGRES_DB:?POSTGRES_DB must be set}
+    logging: *default-logging
+
+  orderpulse-api:
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      APP_ENV: production
+      LEDGER_BACKEND: postgres
+      DATABASE_URL: postgresql://${POSTGRES_USER:?POSTGRES_USER must be set}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@postgres:5432/${POSTGRES_DB:?POSTGRES_DB must be set}
+      REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set}@redis:6379/0
+      API_AUTH_TOKEN: ${API_AUTH_TOKEN:?API_AUTH_TOKEN must be set to a non-default secret}
+      TRUSTED_API_BASE: ${TRUSTED_API_BASE:?TRUSTED_API_BASE must be HTTPS or loopback}
+      ALLOW_SYNTHETIC_ORDERS: "false"
+      NOTIFICATION_ADAPTER: local_recording
+      LOG_LEVEL: INFO
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 3G
+    logging: *default-logging
+
+  orderpulse-outbox:
+    restart: unless-stopped
+    environment:
+      APP_ENV: production
+      LEDGER_BACKEND: postgres
+      DATABASE_URL: postgresql://${POSTGRES_USER:?POSTGRES_USER must be set}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@postgres:5432/${POSTGRES_DB:?POSTGRES_DB must be set}
+      REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set}@redis:6379/0
+      LOG_LEVEL: INFO
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 512M
+    logging: *default-logging
+
+  orderpulse-worker:
+    restart: unless-stopped
+    environment:
+      APP_ENV: production
+      LEDGER_BACKEND: postgres
+      DATABASE_URL: postgresql://${POSTGRES_USER:?POSTGRES_USER must be set}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@postgres:5432/${POSTGRES_DB:?POSTGRES_DB must be set}
+      REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set}@redis:6379/0
+      NOTIFICATION_ADAPTER: local_recording
+      LOG_LEVEL: INFO
+    deploy:
+      replicas: 2
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1G
+    logging: *default-logging

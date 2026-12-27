@@ -128,6 +128,24 @@ class SQLiteLedgerRepository:
                 )
                 """
             )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS agent_feedback (
+                    feedback_id TEXT PRIMARY KEY,
+                    order_id TEXT NOT NULL,
+                    trace_id TEXT NOT NULL DEFAULT '',
+                    operation_id TEXT NOT NULL DEFAULT '',
+                    actor_id TEXT NOT NULL,
+                    rating INTEGER NOT NULL CHECK (rating >= 1 AND rating <= 5),
+                    category TEXT NOT NULL,
+                    comment TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_agent_feedback_created ON agent_feedback(created_at DESC)"
+            )
 
     def close(self) -> None:
         """Close the underlying SQLite connection cleanly."""
@@ -426,6 +444,74 @@ class SQLiteLedgerRepository:
         if updated is None:
             raise KeyError(f"Escalation ticket not found after update: {ticket_id}")
         return self._row_to_ticket(updated), ledger_entry
+
+    def record_feedback(
+        self,
+        *,
+        order_id: str,
+        actor_id: str,
+        rating: int,
+        category: str,
+        comment: str = "",
+        trace_id: str = "",
+        operation_id: str = "",
+    ) -> dict[str, object]:
+        """Persist sanitized operator/reviewer feedback for later quality review."""
+        from orderpulse.core.logging import mask_pii
+
+        if not (1 <= int(rating) <= 5):
+            raise ValueError("rating must be between 1 and 5")
+        fid = f"FDB-{uuid.uuid4().hex[:12].upper()}"
+        now_iso = datetime.now(UTC).isoformat()
+        clean_comment = mask_pii(comment).strip()[:500]
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._conn.execute(
+                    """
+                    INSERT INTO agent_feedback (
+                        feedback_id, order_id, trace_id, operation_id,
+                        actor_id, rating, category, comment, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        fid,
+                        order_id,
+                        trace_id,
+                        operation_id,
+                        actor_id,
+                        int(rating),
+                        category,
+                        clean_comment,
+                        now_iso,
+                    ),
+                )
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+        return {
+            "feedback_id": fid,
+            "order_id": order_id,
+            "trace_id": trace_id,
+            "operation_id": operation_id,
+            "actor_id": actor_id,
+            "rating": int(rating),
+            "category": category,
+            "comment": clean_comment,
+            "created_at": now_iso,
+        }
+
+    def list_feedback(self, limit: int = 50) -> list[dict[str, object]]:
+        """List recent feedback entries newest-first."""
+        safe_limit = max(1, min(int(limit), 200))
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM agent_feedback ORDER BY created_at DESC LIMIT ?",
+                (safe_limit,),
+            ).fetchall()
+        return [dict(r) for r in rows]
 
 
 def read_recent_sqlite_ledger(db_path: Path, limit: int = 30) -> list[dict[str, object]]:

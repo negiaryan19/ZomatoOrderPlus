@@ -25,6 +25,7 @@ from orderpulse.api.schemas import (
     EscalationListResponse,
     EscalationResolveRequest,
     EscalationTicketResponse,
+    FeedbackCreateRequest,
     HealthResponse,
     PolicySearchRequest,
     PolicySearchResponse,
@@ -116,6 +117,11 @@ _INVARIANT_VIOLATIONS = Gauge(
     "orderpulse_invariant_violations_total",
     "Financial invariant violation count by invariant name",
     ["invariant"],
+)
+_FEEDBACK_SUBMISSIONS = Counter(
+    "orderpulse_feedback_submissions_total",
+    "Operator/reviewer feedback items captured for later quality review",
+    ["category"],
 )
 
 
@@ -396,6 +402,12 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
         limiter: SlidingWindowRateLimiter = request.app.state.rate_limiter
         client_host = request.client.host if request.client else "local"
         limiter.check(client_host)
+
+    async def _require_operator(
+        request: Request,
+        ctx: Annotated[AppContainer, Depends(get_container)],
+    ) -> None:
+        _authorize_operator(request, ctx)
 
     @application.get("/v1/health", response_model=HealthResponse)
     async def health(ctx: Annotated[AppContainer, Depends(get_container)]) -> HealthResponse:
@@ -859,6 +871,85 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
             ctx.store.storage.list_notifications, status=status, limit=limit
         )
         return {"notifications": rows, "total": len(rows), "backend": "postgres"}
+
+    @application.get(
+        "/v1/ops/audit",
+        dependencies=[Depends(_enforce_rate_limit)],
+    )
+    async def ops_list_audit_events(
+        request: Request,
+        ctx: Annotated[AppContainer, Depends(get_container)],
+        order_id: str | None = None,
+        limit: int = 50,
+    ) -> dict[str, object]:
+        """List sanitized approval, credit, and operator adjustment history (operator auth required)."""
+        _authorize_operator(request, ctx)
+        safe_limit = max(1, min(limit, 200))
+        if isinstance(ctx.store.storage, PostgresLedgerRepository):
+            rows = await asyncio.to_thread(
+                ctx.store.storage.list_audit_events,
+                order_id=order_id,
+                limit=safe_limit,
+            )
+            return {"events": rows, "total": len(rows), "backend": "postgres"}
+        # SQLite/JSONL fallback: surface committed ledger entries (read-only, sanitized)
+        ledger = await asyncio.to_thread(
+            lambda: (
+                ctx.store.storage.load_ledger()
+                if ctx.store.storage is not None
+                else list(ctx.store.credit_ledger)
+            )
+        )
+        if order_id:
+            ledger = [r for r in ledger if str(r.get("order_id", "")) == order_id]
+        recent = list(reversed(ledger))[:safe_limit]
+        return {"events": recent, "total": len(recent), "backend": ctx.settings.ledger_backend}
+
+    @application.post(
+        "/v1/ops/feedback",
+        dependencies=[Depends(_enforce_rate_limit), Depends(_require_operator)],
+    )
+    async def ops_submit_feedback(
+        payload: FeedbackCreateRequest,
+        ctx: Annotated[AppContainer, Depends(get_container)],
+    ) -> dict[str, object]:
+        """Persist sanitized operator/reviewer feedback for later quality review (operator auth required)."""
+        storage = ctx.store.storage
+        if storage is None or not hasattr(storage, "record_feedback"):
+            raise HTTPException(
+                status_code=400,
+                detail="Persistent feedback capture requires LEDGER_BACKEND=sqlite or postgres",
+            )
+        trace_id = payload.trace_id or get_trace_id() or ""
+        record = await asyncio.to_thread(
+            storage.record_feedback,
+            order_id=payload.order_id,
+            actor_id=payload.actor_id,
+            rating=payload.rating,
+            category=payload.category,
+            comment=payload.comment,
+            trace_id=trace_id,
+            operation_id=payload.operation_id,
+        )
+        _FEEDBACK_SUBMISSIONS.labels(category=payload.category).inc()
+        return cast(dict[str, object], record)
+
+    @application.get(
+        "/v1/ops/feedback",
+        dependencies=[Depends(_enforce_rate_limit)],
+    )
+    async def ops_list_feedback(
+        request: Request,
+        ctx: Annotated[AppContainer, Depends(get_container)],
+        limit: int = 50,
+    ) -> dict[str, object]:
+        """List recent captured feedback entries (operator auth required)."""
+        _authorize_operator(request, ctx)
+        storage = ctx.store.storage
+        if storage is None or not hasattr(storage, "list_feedback"):
+            return {"feedback": [], "total": 0, "backend": ctx.settings.ledger_backend}
+        rows = await asyncio.to_thread(storage.list_feedback, limit=max(1, min(limit, 200)))
+        return {"feedback": rows, "total": len(rows), "backend": ctx.settings.ledger_backend}
 
     return application
 

@@ -45,6 +45,11 @@ _HINGLISH_TERM_MAP: dict[str, str] = {
     "gayab": "missing incomplete",
     "gir": "spillage spill damaged",
     "bikhra": "spillage damage",
+    "spill": "spillage damaged leaked container",
+    "leaked": "spillage damaged container",
+    "leak": "spillage damaged container",
+    "pahuncha": "arrived delivery",
+    "der": "late delay",
     "beech": "in transit",
 }
 
@@ -101,6 +106,7 @@ class HybridDomainReranker:
         wants_delay = bool(
             q_tokens & {"delay", "late", "min", "minutes", "monsoon", "jam", "elapsed"}
         )
+        wants_spill = bool(q_tokens & {"spill", "spillage", "leaked", "leak", "bikhra", "gir"})
         wants_gold = bool(q_tokens & {"gold"})
         wants_fallback = bool(q_tokens & {"fallback", "timeout", "outage", "provider"})
 
@@ -126,6 +132,8 @@ class HybridDomainReranker:
                 "CX-DEL-1.2",
             }:
                 domain_boost += 0.14
+            if wants_spill and chunk.clause_id in {"CX-SPL-2.1", "CX-SPL-2.2"}:
+                domain_boost += 0.20
             if wants_gold and chunk.section == "gold":
                 domain_boost += 0.12
             if wants_fallback and chunk.clause_id in {"OPS-FB-1.1", "OPS-FB-1.2"}:
@@ -185,7 +193,7 @@ class HybridRetriever:
         self,
         index_dir: Path,
         policies_dir: Path | None = None,
-        alpha: float = 0.7,
+        alpha: float = 0.5,
         embedder: PolicyEmbedder | None = None,
         embedding_model_name: str = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
         reranker: PolicyReranker | None = None,
