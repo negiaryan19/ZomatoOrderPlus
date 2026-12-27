@@ -57,7 +57,30 @@ make serve                   # or make dashboard · CLI: orderpulse --help
 
 Phase 2 verification: `ruff check` (`0` errors), `ruff format --check` (`70` files), `mypy --strict orderpulse/` (`56` source files), `pytest -q --cov=orderpulse` (**`78/78` passed, `88.93%` coverage**).
 
+## Phase 3 Summary — Production Reliability (PostgreSQL, Outbox, Redis Streams, Observability)
+
+> Full report: [Phase 3 Production Reliability](reports/phase3_production_reliability.md) · [Recovery Verification](reports/phase3_recovery_test.md) · [Multi-Process Load Test](reports/phase3_load_test.md) · [Operations Runbook](docs/runbooks/phase3_operations.md) · [Postgres Migration Guide](docs/migrations/postgres_migration.md).
+
+- **Persistence:** `PostgresLedgerRepository` (`psycopg[binary,pool]`) + versioned SQL migrations (`001` → `002`) + read-only SQLite importer (`orderpulse db import-sqlite --source ... --dest ... [--dry-run]`). `SQLiteLedgerRepository` retained for local dev.
+- **Concurrency & Idempotency:** Scoped `(operation_scope, idempotency_key)` leases + canonical request fingerprints + single-transaction commit across ledger/escalation, idempotency, financial audit, outbox, notifications, and background jobs.
+- **Durable Jobs & Notifications:** Transactional outbox publisher (`orderpulse outbox`) + Redis Streams worker (`orderpulse worker`) with `queued`/`running`/`retrying`/`succeeded`/`failed` states, lease recovery, DLQ retry, and `local_recording` adapter (sends NO real customer messages).
+- **Observability & Ops:** `/v1/health/live`, `/v1/health/ready`, operator-authenticated `/v1/ops/{status,jobs,jobs/{id}/retry,notifications}`, low-cardinality Prometheus metrics, [prometheus_alerts.yml](ops/prometheus_alerts.yml), and 7th dashboard tab `"Phase 3: Production Ops"`.
+- **Verified (Real PostgreSQL 17.12 + Redis 8.12.2):** `85/85` tests passed (`86.65%` coverage), `ruff`/`mypy --strict` (`66` files) clean, `2` APIs + `1` outbox + `2` workers load test `0%` errors (`P95 2.42 ms` risk seq, `241.54 ms` distinct offline agent, `42.81 ms` replay, `67/67` drained, `0` invariant violations).
+
+```bash
+# Phase 3 local startup (Docker Compose)
+docker compose -f docker-compose.yml -f docker-compose.ui.yml up --build
+
+# Or run migrations / outbox / worker directly against PostgreSQL + Redis
+orderpulse db migrate
+orderpulse db import-sqlite --source artifacts/orderpulse.db --dest "$DATABASE_URL" --dry-run
+orderpulse outbox
+orderpulse worker
+```
+
 ## Presentation & Demo Materials
+
+- [Phase 3 Audit](reports/phase3_audit.md) · [Phase 3 Production Reliability](reports/phase3_production_reliability.md) · [Recovery Test](reports/phase3_recovery_test.md) · [Load Test](reports/phase3_load_test.md)
 
 - [Phase 1 Audit](reports/phase1_audit.md) · [Phase 1 Real-Data Evaluation](reports/phase1_real_data_evaluation.md) · [Held-Out Business Cost Evaluation](reports/business_cost_evaluation.md)
 - [Phase 2 Audit](reports/phase2_audit.md) · [Phase 2 Agent Evaluation](reports/phase2_agent_evaluation.md) · [Adversarial Evaluation](reports/adversarial_evaluation.md) · [Human Review Instructions](reports/human_review_instructions.md)

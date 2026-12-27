@@ -9,9 +9,41 @@ on:
 jobs:
   check:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: orderpulse
+          POSTGRES_PASSWORD: ci-test-password
+          POSTGRES_DB: orderpulse_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U orderpulse -d orderpulse_ci"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+
+    env:
+      ORDERPULSE_TEST_POSTGRES_URL: postgresql://orderpulse:ci-test-password@127.0.0.1:5432/orderpulse_ci
+      ORDERPULSE_TEST_REDIS_URL: redis://127.0.0.1:6379/0
+      HF_HUB_DISABLE_TELEMETRY: "1"
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Install PostgreSQL client tools (pg_dump / pg_restore)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends postgresql-client
 
       - name: Set up uv and Python 3.12
         uses: astral-sh/setup-uv@v5
@@ -32,7 +64,7 @@ jobs:
       - name: Strict static type check (mypy)
         run: .venv/bin/mypy --strict orderpulse/
 
-      - name: Run test suite with coverage gate (>= 80%)
+      - name: Run full test suite incl. real PostgreSQL + Redis integration & coverage (>= 80%)
         run: .venv/bin/python -m pytest -q --cov=orderpulse
 
       - name: Validate Docker Compose configs

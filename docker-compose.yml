@@ -1,4 +1,42 @@
 services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-orderpulse}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-orderpulse-local-dev}
+      POSTGRES_DB: ${POSTGRES_DB:-orderpulse}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-orderpulse} -d ${POSTGRES_DB:-orderpulse}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    stop_grace_period: 30s
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    stop_grace_period: 15s
+
+  orderpulse-migrate:
+    build: .
+    command: ["orderpulse", "db", "migrate"]
+    environment:
+      LEDGER_BACKEND: postgres
+      DATABASE_URL: postgresql://${POSTGRES_USER:-orderpulse}:${POSTGRES_PASSWORD:-orderpulse-local-dev}@postgres:5432/${POSTGRES_DB:-orderpulse}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
   orderpulse-api:
     build: .
     ports:
@@ -10,17 +48,75 @@ services:
       HOME: /home/orderpulse
       HF_HOME: /home/orderpulse/.cache/huggingface
       HF_HUB_DISABLE_TELEMETRY: "1"
+      LEDGER_BACKEND: postgres
+      DATABASE_URL: postgresql://${POSTGRES_USER:-orderpulse}:${POSTGRES_PASSWORD:-orderpulse-local-dev}@postgres:5432/${POSTGRES_DB:-orderpulse}
+      REDIS_URL: redis://redis:6379/0
+      NOTIFICATION_ADAPTER: local_recording
+      API_AUTH_TOKEN: ${API_AUTH_TOKEN:-orderpulse-local-dev-token}
     volumes:
       - ./data:/app/data
       - ./artifacts:/app/artifacts
       - ./reports:/app/reports
       - hf_cache:/home/orderpulse/.cache/huggingface
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      orderpulse-migrate:
+        condition: service_completed_successfully
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/v1/health')"]
-      interval: 30s
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/v1/health/ready')"]
+      interval: 15s
       timeout: 5s
-      retries: 3
+      retries: 5
       start_period: 120s
+    stop_grace_period: 30s
+
+  orderpulse-outbox:
+    build: .
+    command: ["orderpulse", "outbox"]
+    env_file:
+      - .env.example
+    environment:
+      PROJECT_ROOT: /app
+      HOME: /home/orderpulse
+      LEDGER_BACKEND: postgres
+      DATABASE_URL: postgresql://${POSTGRES_USER:-orderpulse}:${POSTGRES_PASSWORD:-orderpulse-local-dev}@postgres:5432/${POSTGRES_DB:-orderpulse}
+      REDIS_URL: redis://redis:6379/0
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      orderpulse-migrate:
+        condition: service_completed_successfully
+    stop_grace_period: 20s
+
+  orderpulse-worker:
+    build: .
+    command: ["orderpulse", "worker"]
+    env_file:
+      - .env.example
+    environment:
+      PROJECT_ROOT: /app
+      HOME: /home/orderpulse
+      LEDGER_BACKEND: postgres
+      DATABASE_URL: postgresql://${POSTGRES_USER:-orderpulse}:${POSTGRES_PASSWORD:-orderpulse-local-dev}@postgres:5432/${POSTGRES_DB:-orderpulse}
+      REDIS_URL: redis://redis:6379/0
+      NOTIFICATION_ADAPTER: local_recording
+    volumes:
+      - ./artifacts:/app/artifacts
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      orderpulse-migrate:
+        condition: service_completed_successfully
+    stop_grace_period: 30s
 
 volumes:
   hf_cache:
+  pg_data:
+  redis_data:
