@@ -65,6 +65,20 @@ class Settings(BaseSettings):
     llm_api_key: str = ""
     model_name: str = "llama3.1:8b"
     llm_base_url: str = "http://localhost:11434/v1"
+    openai_api_key: str = ""
+    openai_base_url: str = "https://api.openai.com/v1"
+    openai_model_name: str = "gpt-4o-mini"
+    anthropic_api_key: str = ""
+    anthropic_base_url: str = "https://api.anthropic.com/v1"
+    anthropic_model_name: str = "claude-3-5-haiku-latest"
+    gemini_api_key: str = ""
+    google_api_key: str = ""
+    gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta"
+    gemini_model_name: str = "gemini-2.0-flash"
+    llm_max_retries: int = Field(default=3, ge=1, le=6)
+    llm_input_cost_per_1m_usd: float | None = None
+    llm_output_cost_per_1m_usd: float | None = None
+    allow_provider_fallback_in_eval: bool = False
     embedding_model_name: str = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 
     model_version: str = ""

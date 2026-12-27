@@ -1,10 +1,14 @@
-"""LLMClient implementations: OpenAI/Ollama async HTTP client and offline deterministic client."""
+"""LLMClient implementations: OpenAI/Ollama, Anthropic, Gemini, and deterministic offline client."""
 
+from __future__ import annotations
+
+import asyncio
 import json
+import random
 import re
 import time
-from collections.abc import AsyncIterator
-from typing import Any, cast
+from collections.abc import AsyncIterator, Callable
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlparse
 
 import httpx
@@ -16,8 +20,130 @@ from orderpulse.agent.guardrails import (
     has_wrong_order_issue,
 )
 from orderpulse.agent.prompts import detect_language
-from orderpulse.core.decorators import async_retry_with_backoff
-from orderpulse.core.schemas import LLMResponse, Message, ToolSpec, to_float, to_int
+from orderpulse.core.schemas import LLMResponse, Message, ToolCall, ToolSpec, to_float, to_int
+
+if TYPE_CHECKING:
+    from orderpulse.config import Settings
+
+# Estimated pricing per 1M tokens (USD) for reporting/comparison only (zero for local/offline).
+DEFAULT_PRICING_PER_1M_USD: dict[str, tuple[float, float]] = {
+    "gpt-4o-mini": (0.15, 0.60),
+    "gpt-4o": (2.50, 10.00),
+    "claude-3-5-haiku-latest": (0.80, 4.00),
+    "claude-3-5-sonnet-latest": (3.00, 15.00),
+    "claude-3-haiku-20240307": (0.25, 1.25),
+    "gemini-2.0-flash": (0.10, 0.40),
+    "gemini-1.5-flash": (0.075, 0.30),
+}
+
+
+class ProviderUnavailableError(RuntimeError):
+    """Raised when an explicitly requested LLM provider is unconfigured or unreachable."""
+
+
+def estimate_cost_usd(
+    provider: str,
+    model_name: str,
+    prompt_tokens: int,
+    completion_tokens: int,
+    input_cost_per_1m_usd: float | None = None,
+    output_cost_per_1m_usd: float | None = None,
+) -> float:
+    """Estimate USD inference cost from reported token usage (``0.0`` for local/offline)."""
+    norm_provider = provider.strip().lower()
+    if norm_provider in {"ollama", "deterministic_offline", "offline"}:
+        return 0.0
+    default_in, default_out = DEFAULT_PRICING_PER_1M_USD.get(model_name, (0.50, 2.00))
+    in_rate = default_in if input_cost_per_1m_usd is None else max(0.0, input_cost_per_1m_usd)
+    out_rate = default_out if output_cost_per_1m_usd is None else max(0.0, output_cost_per_1m_usd)
+    cost = (max(0, prompt_tokens) * in_rate + max(0, completion_tokens) * out_rate) / 1_000_000.0
+    return round(float(cost), 8)
+
+
+def _validate_provider_url(base_url: str, api_key: str) -> str:
+    """Validate URL syntax and enforce HTTPS when transmitting non-local API credentials."""
+    normalized_url = base_url.rstrip("/")
+    parsed = urlparse(normalized_url)
+    host = (parsed.hostname or "").lower()
+    is_local = host in {"localhost", "127.0.0.1", "::1"}
+    has_real_key = bool(api_key.strip()) and api_key.strip().lower() != "ollama"
+    if parsed.scheme not in {"http", "https"} or not host:
+        raise ValueError(f"Invalid LLM base_url: {base_url!r}")
+    if has_real_key and not is_local and parsed.scheme != "https":
+        raise ValueError(
+            "Refusing to send non-local API key over insecure http:// scheme; use https://."
+        )
+    return normalized_url
+
+
+def _is_non_retryable_http_error(exc: Exception) -> bool:
+    """Return ``True`` for HTTP 4xx auth/config errors that should fail fast without retries."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code in {400, 401, 403, 404}
+    return False
+
+
+async def _post_with_retries(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    headers: dict[str, str],
+    json_payload: dict[str, object],
+    max_retries: int,
+    base_delay: float = 0.25,
+) -> httpx.Response:
+    """POST JSON payload with bounded jittered retries on transient HTTP/network failures."""
+    attempts = max(1, int(max_retries))
+    last_exc: Exception | None = None
+    for attempt in range(attempts):
+        try:
+            resp = await client.post(url, headers=headers, json=json_payload)
+            resp.raise_for_status()
+            return resp
+        except Exception as exc:
+            last_exc = exc
+            if _is_non_retryable_http_error(exc) or attempt >= attempts - 1:
+                raise
+            delay = base_delay * (2**attempt) + random.uniform(0.0, 0.1)
+            await asyncio.sleep(delay)
+    assert last_exc is not None
+    raise last_exc
+
+
+def _parse_openai_tool_calls(raw_calls: object) -> list[ToolCall]:
+    """Safely convert OpenAI-compatible ``tool_calls`` JSON list into typed ``ToolCall`` items."""
+    if not isinstance(raw_calls, list):
+        return []
+    parsed: list[ToolCall] = []
+    for item in raw_calls:
+        if not isinstance(item, dict):
+            continue
+        fn_raw = item.get("function")
+        if not isinstance(fn_raw, dict):
+            continue
+        name = str(fn_raw.get("name") or "").strip()
+        if not name:
+            continue
+        raw_args = fn_raw.get("arguments", {})
+        if isinstance(raw_args, str):
+            try:
+                args_obj = json.loads(raw_args) if raw_args.strip() else {}
+            except json.JSONDecodeError:
+                args_obj = {"_raw_invalid_json": raw_args}
+        elif isinstance(raw_args, dict):
+            args_obj = raw_args
+        else:
+            args_obj = {"_raw_invalid_args": str(raw_args)}
+        if not isinstance(args_obj, dict):
+            args_obj = {"_raw_invalid_args": str(args_obj)}
+        parsed.append(
+            ToolCall(
+                name=name,
+                arguments={str(k): v for k, v in args_obj.items()},
+                call_id=str(item.get("id") or ""),
+            )
+        )
+    return parsed
 
 
 class OpenAICompatibleLLMClient:
@@ -29,24 +155,25 @@ class OpenAICompatibleLLMClient:
         model_name: str,
         api_key: str = "",
         timeout_seconds: float = 10.0,
+        provider: str = "openai",
+        max_retries: int = 3,
+        input_cost_per_1m_usd: float | None = None,
+        output_cost_per_1m_usd: float | None = None,
     ) -> None:
         """Initialize OpenAI-compatible HTTP client."""
-        normalized_url = base_url.rstrip("/")
-        parsed = urlparse(normalized_url)
-        host = (parsed.hostname or "").lower()
-        is_local = host in {"localhost", "127.0.0.1", "::1"}
-        has_real_key = bool(api_key.strip()) and api_key.strip().lower() != "ollama"
-        if parsed.scheme not in {"http", "https"} or not host:
-            raise ValueError(f"Invalid LLM base_url: {base_url!r}")
-        if has_real_key and not is_local and parsed.scheme != "https":
-            raise ValueError(
-                "Refusing to send non-local API key over insecure http:// scheme; use https://."
-            )
-
+        normalized_url = _validate_provider_url(base_url, api_key)
         self.base_url = normalized_url
         self.model_name = model_name
+        self.provider = (
+            "ollama"
+            if provider == "openai" and (not api_key.strip() or api_key.strip().lower() == "ollama")
+            else provider
+        )
         self.api_key = api_key or "ollama"
         self.timeout_seconds = timeout_seconds
+        self.max_retries = max(1, int(max_retries))
+        self.input_cost_per_1m_usd = input_cost_per_1m_usd
+        self.output_cost_per_1m_usd = output_cost_per_1m_usd
         self._client: httpx.AsyncClient | None = None
 
     def _get_client(self) -> httpx.AsyncClient:
@@ -60,14 +187,13 @@ class OpenAICompatibleLLMClient:
         if self._client is not None and not self._client.is_closed:
             await self._client.aclose()
 
-    @async_retry_with_backoff(max_attempts=3, base_delay=0.3, jitter=True)
     async def complete(
         self,
         messages: list[Message],
         tools: list[ToolSpec],
         response_model: type[BaseModel] | None = None,
     ) -> LLMResponse:
-        """Send chat completion request and return unified ``LLMResponse``."""
+        """Send chat completion request and return unified ``LLMResponse`` with usage/cost."""
         t0 = time.perf_counter()
         headers = {
             "Authorization": f"Bearer {self.api_key}",
@@ -101,24 +227,442 @@ class OpenAICompatibleLLMClient:
             ]
 
         client = self._get_client()
-        resp = await client.post(
+        resp = await _post_with_retries(
+            client,
             f"{self.base_url}/chat/completions",
             headers=headers,
-            json=payload,
+            json_payload=payload,
+            max_retries=self.max_retries,
         )
-        resp.raise_for_status()
         data = resp.json()
-
         choice = data["choices"][0]["message"]
         content = str(choice.get("content") or "")
+        tool_calls = _parse_openai_tool_calls(choice.get("tool_calls"))
+        usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+        p_tok = to_int(usage.get("prompt_tokens"), 0)
+        c_tok = to_int(usage.get("completion_tokens"), 0)
+        t_tok = to_int(usage.get("total_tokens"), p_tok + c_tok)
+        est_cost = estimate_cost_usd(
+            self.provider,
+            self.model_name,
+            p_tok,
+            c_tok,
+            self.input_cost_per_1m_usd,
+            self.output_cost_per_1m_usd,
+        )
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        return LLMResponse(content=content, model=self.model_name, latency_ms=elapsed_ms)
+        return LLMResponse(
+            content=content,
+            tool_calls=tool_calls,
+            model=self.model_name,
+            provider=self.provider,
+            latency_ms=elapsed_ms,
+            prompt_tokens=p_tok,
+            completion_tokens=c_tok,
+            total_tokens=t_tok,
+            estimated_cost_usd=est_cost,
+        )
 
     async def stream(self, messages: list[Message]) -> AsyncIterator[str]:
-        """Stream assistant text tokens word-by-word or via SSE from completion."""
+        """Stream assistant text tokens word-by-word from completion."""
         resp = await self.complete(messages, tools=[])
         for token in resp.content.split(" "):
             yield token + " "
+
+
+class AnthropicLLMClient:
+    """Async ``LLMClient`` for Anthropic Messages API (``/v1/messages``)."""
+
+    def __init__(
+        self,
+        api_key: str,
+        model_name: str = "claude-3-5-haiku-latest",
+        base_url: str = "https://api.anthropic.com/v1",
+        timeout_seconds: float = 10.0,
+        max_retries: int = 3,
+        max_tokens: int = 1024,
+        input_cost_per_1m_usd: float | None = None,
+        output_cost_per_1m_usd: float | None = None,
+    ) -> None:
+        """Initialize Anthropic Messages HTTP client without hardcoding secrets."""
+        if not api_key.strip():
+            raise ProviderUnavailableError("ANTHROPIC_API_KEY is required for AnthropicLLMClient.")
+        self.base_url = _validate_provider_url(base_url, api_key)
+        self.api_key = api_key.strip()
+        self.model_name = model_name
+        self.provider = "anthropic"
+        self.timeout_seconds = timeout_seconds
+        self.max_retries = max(1, int(max_retries))
+        self.max_tokens = max_tokens
+        self.input_cost_per_1m_usd = input_cost_per_1m_usd
+        self.output_cost_per_1m_usd = output_cost_per_1m_usd
+        self._client: httpx.AsyncClient | None = None
+
+    def _get_client(self) -> httpx.AsyncClient:
+        if self._client is None or self._client.is_closed:
+            self._client = httpx.AsyncClient(timeout=self.timeout_seconds)
+        return self._client
+
+    async def aclose(self) -> None:
+        """Close the shared HTTP client connection pool."""
+        if self._client is not None and not self._client.is_closed:
+            await self._client.aclose()
+
+    async def complete(
+        self,
+        messages: list[Message],
+        tools: list[ToolSpec],
+        response_model: type[BaseModel] | None = None,
+    ) -> LLMResponse:
+        """Send request to Anthropic ``/messages`` and normalize text, tool calls, usage, and cost."""
+        t0 = time.perf_counter()
+        system_parts = [m.content for m in messages if m.role == "system"]
+        chat_msgs = [
+            {
+                "role": "assistant" if m.role == "assistant" else "user",
+                "content": m.content,
+            }
+            for m in messages
+            if m.role != "system"
+        ]
+        if response_model is not None:
+            system_parts.append(
+                f"Respond ONLY with valid JSON matching schema {response_model.__name__}."
+            )
+        payload: dict[str, object] = {
+            "model": self.model_name,
+            "max_tokens": self.max_tokens,
+            "temperature": 0.1,
+            "messages": chat_msgs or [{"role": "user", "content": ""}],
+        }
+        if system_parts:
+            payload["system"] = "\n\n".join(system_parts)
+        if tools:
+            payload["tools"] = [
+                {
+                    "name": t.name,
+                    "description": t.description,
+                    "input_schema": t.parameters_schema,
+                }
+                for t in tools
+            ]
+        headers = {
+            "x-api-key": self.api_key,
+            "anthropic-version": "2023-06-01",
+            "Content-Type": "application/json",
+        }
+        resp = await _post_with_retries(
+            self._get_client(),
+            f"{self.base_url}/messages",
+            headers=headers,
+            json_payload=payload,
+            max_retries=self.max_retries,
+        )
+        data = resp.json()
+        blocks = data.get("content") if isinstance(data.get("content"), list) else []
+        text_chunks: list[str] = []
+        tool_calls: list[ToolCall] = []
+        for blk in blocks:
+            if not isinstance(blk, dict):
+                continue
+            if blk.get("type") == "text":
+                text_chunks.append(str(blk.get("text") or ""))
+            elif blk.get("type") == "tool_use":
+                raw_in = blk.get("input")
+                args = (
+                    {str(k): v for k, v in raw_in.items()}
+                    if isinstance(raw_in, dict)
+                    else {"_raw_invalid_args": str(raw_in)}
+                )
+                tool_calls.append(
+                    ToolCall(
+                        name=str(blk.get("name") or ""),
+                        arguments=args,
+                        call_id=str(blk.get("id") or ""),
+                    )
+                )
+        usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+        p_tok = to_int(usage.get("input_tokens"), 0)
+        c_tok = to_int(usage.get("output_tokens"), 0)
+        est_cost = estimate_cost_usd(
+            self.provider,
+            self.model_name,
+            p_tok,
+            c_tok,
+            self.input_cost_per_1m_usd,
+            self.output_cost_per_1m_usd,
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        return LLMResponse(
+            content="\n".join(text_chunks).strip(),
+            tool_calls=tool_calls,
+            model=str(data.get("model") or self.model_name),
+            provider=self.provider,
+            latency_ms=elapsed_ms,
+            prompt_tokens=p_tok,
+            completion_tokens=c_tok,
+            total_tokens=p_tok + c_tok,
+            estimated_cost_usd=est_cost,
+        )
+
+    async def stream(self, messages: list[Message]) -> AsyncIterator[str]:
+        """Stream assistant text tokens from completion."""
+        resp = await self.complete(messages, tools=[])
+        for token in resp.content.split(" "):
+            yield token + " "
+
+
+class GeminiLLMClient:
+    """Async ``LLMClient`` for Google Gemini ``generateContent`` REST API."""
+
+    def __init__(
+        self,
+        api_key: str,
+        model_name: str = "gemini-2.0-flash",
+        base_url: str = "https://generativelanguage.googleapis.com/v1beta",
+        timeout_seconds: float = 10.0,
+        max_retries: int = 3,
+        input_cost_per_1m_usd: float | None = None,
+        output_cost_per_1m_usd: float | None = None,
+    ) -> None:
+        """Initialize Gemini REST client sending key via ``x-goog-api-key`` header (never URL)."""
+        if not api_key.strip():
+            raise ProviderUnavailableError("GEMINI_API_KEY is required for GeminiLLMClient.")
+        self.base_url = _validate_provider_url(base_url, api_key)
+        self.api_key = api_key.strip()
+        self.model_name = model_name
+        self.provider = "gemini"
+        self.timeout_seconds = timeout_seconds
+        self.max_retries = max(1, int(max_retries))
+        self.input_cost_per_1m_usd = input_cost_per_1m_usd
+        self.output_cost_per_1m_usd = output_cost_per_1m_usd
+        self._client: httpx.AsyncClient | None = None
+
+    def _get_client(self) -> httpx.AsyncClient:
+        if self._client is None or self._client.is_closed:
+            self._client = httpx.AsyncClient(timeout=self.timeout_seconds)
+        return self._client
+
+    async def aclose(self) -> None:
+        """Close the shared HTTP client connection pool."""
+        if self._client is not None and not self._client.is_closed:
+            await self._client.aclose()
+
+    async def complete(
+        self,
+        messages: list[Message],
+        tools: list[ToolSpec],
+        response_model: type[BaseModel] | None = None,
+    ) -> LLMResponse:
+        """Send request to Gemini ``generateContent`` and normalize text, tool calls, usage, and cost."""
+        t0 = time.perf_counter()
+        system_parts = [m.content for m in messages if m.role == "system"]
+        contents = [
+            {
+                "role": "model" if m.role == "assistant" else "user",
+                "parts": [{"text": m.content}],
+            }
+            for m in messages
+            if m.role != "system"
+        ]
+        gen_cfg: dict[str, object] = {"temperature": 0.1}
+        if response_model is not None:
+            gen_cfg["responseMimeType"] = "application/json"
+            system_parts.append(
+                f"Respond ONLY with valid JSON matching schema {response_model.__name__}."
+            )
+        payload: dict[str, object] = {
+            "contents": contents or [{"role": "user", "parts": [{"text": ""}]}],
+            "generationConfig": gen_cfg,
+        }
+        if system_parts:
+            payload["systemInstruction"] = {"parts": [{"text": "\n\n".join(system_parts)}]}
+        if tools:
+            payload["tools"] = [
+                {
+                    "functionDeclarations": [
+                        {
+                            "name": t.name,
+                            "description": t.description,
+                            "parameters": t.parameters_schema,
+                        }
+                        for t in tools
+                    ]
+                }
+            ]
+        headers = {
+            "x-goog-api-key": self.api_key,
+            "Content-Type": "application/json",
+        }
+        resp = await _post_with_retries(
+            self._get_client(),
+            f"{self.base_url}/models/{self.model_name}:generateContent",
+            headers=headers,
+            json_payload=payload,
+            max_retries=self.max_retries,
+        )
+        data = resp.json()
+        candidates = data.get("candidates") if isinstance(data.get("candidates"), list) else []
+        text_chunks: list[str] = []
+        tool_calls: list[ToolCall] = []
+        if candidates and isinstance(candidates[0], dict):
+            content_obj = candidates[0].get("content")
+            parts = content_obj.get("parts") if isinstance(content_obj, dict) else []
+            for part in parts if isinstance(parts, list) else []:
+                if not isinstance(part, dict):
+                    continue
+                if "text" in part:
+                    text_chunks.append(str(part.get("text") or ""))
+                elif isinstance(part.get("functionCall"), dict):
+                    fc = part["functionCall"]
+                    raw_args = fc.get("args")
+                    args = (
+                        {str(k): v for k, v in raw_args.items()}
+                        if isinstance(raw_args, dict)
+                        else {}
+                    )
+                    tool_calls.append(ToolCall(name=str(fc.get("name") or ""), arguments=args))
+        usage = data.get("usageMetadata") if isinstance(data.get("usageMetadata"), dict) else {}
+        p_tok = to_int(usage.get("promptTokenCount"), 0)
+        c_tok = to_int(usage.get("candidatesTokenCount"), 0)
+        t_tok = to_int(usage.get("totalTokenCount"), p_tok + c_tok)
+        est_cost = estimate_cost_usd(
+            self.provider,
+            self.model_name,
+            p_tok,
+            c_tok,
+            self.input_cost_per_1m_usd,
+            self.output_cost_per_1m_usd,
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        return LLMResponse(
+            content="\n".join(text_chunks).strip(),
+            tool_calls=tool_calls,
+            model=self.model_name,
+            provider=self.provider,
+            latency_ms=elapsed_ms,
+            prompt_tokens=p_tok,
+            completion_tokens=c_tok,
+            total_tokens=t_tok,
+            estimated_cost_usd=est_cost,
+        )
+
+    async def stream(self, messages: list[Message]) -> AsyncIterator[str]:
+        """Stream assistant text tokens from completion."""
+        resp = await self.complete(messages, tools=[])
+        for token in resp.content.split(" "):
+            yield token + " "
+
+
+def build_llm_client(
+    cfg: "Settings",
+    provider: str | None = None,
+    *,
+    model_name: str | None = None,
+    allow_fallback: bool = True,
+    ollama_probe: Callable[[str, str], str | None] | None = None,
+) -> (
+    OpenAICompatibleLLMClient
+    | AnthropicLLMClient
+    | GeminiLLMClient
+    | "DeterministicOfflineLLMClient"
+):
+    """Instantiate configured LLM provider; never silently substitute when ``allow_fallback=False``."""
+    selected = (provider or cfg.llm_provider or "ollama").strip().lower()
+    if selected in {"offline", "deterministic", "deterministic_offline"}:
+        return DeterministicOfflineLLMClient()
+
+    if selected == "openai":
+        key = cfg.openai_api_key.strip() or (
+            cfg.llm_api_key.strip() if cfg.llm_provider.strip().lower() == "openai" else ""
+        )
+        if not key or key == "your-api-key-here":
+            if allow_fallback:
+                return DeterministicOfflineLLMClient()
+            raise ProviderUnavailableError("OPENAI_API_KEY is not configured.")
+        return OpenAICompatibleLLMClient(
+            base_url=cfg.openai_base_url,
+            model_name=model_name or cfg.openai_model_name,
+            api_key=key,
+            timeout_seconds=cfg.agent_timeout_seconds,
+            provider="openai",
+            max_retries=cfg.llm_max_retries,
+            input_cost_per_1m_usd=cfg.llm_input_cost_per_1m_usd,
+            output_cost_per_1m_usd=cfg.llm_output_cost_per_1m_usd,
+        )
+
+    if selected == "anthropic":
+        key = cfg.anthropic_api_key.strip() or (
+            cfg.llm_api_key.strip() if cfg.llm_provider.strip().lower() == "anthropic" else ""
+        )
+        if not key or key == "your-api-key-here":
+            if allow_fallback:
+                return DeterministicOfflineLLMClient()
+            raise ProviderUnavailableError("ANTHROPIC_API_KEY is not configured.")
+        return AnthropicLLMClient(
+            api_key=key,
+            model_name=model_name or cfg.anthropic_model_name,
+            base_url=cfg.anthropic_base_url,
+            timeout_seconds=cfg.agent_timeout_seconds,
+            max_retries=cfg.llm_max_retries,
+            input_cost_per_1m_usd=cfg.llm_input_cost_per_1m_usd,
+            output_cost_per_1m_usd=cfg.llm_output_cost_per_1m_usd,
+        )
+
+    if selected == "gemini":
+        key = (
+            cfg.gemini_api_key.strip()
+            or cfg.google_api_key.strip()
+            or (cfg.llm_api_key.strip() if cfg.llm_provider.strip().lower() == "gemini" else "")
+        )
+        if not key or key == "your-api-key-here":
+            if allow_fallback:
+                return DeterministicOfflineLLMClient()
+            raise ProviderUnavailableError("GEMINI_API_KEY/GOOGLE_API_KEY is not configured.")
+        return GeminiLLMClient(
+            api_key=key,
+            model_name=model_name or cfg.gemini_model_name,
+            base_url=cfg.gemini_base_url,
+            timeout_seconds=cfg.agent_timeout_seconds,
+            max_retries=cfg.llm_max_retries,
+            input_cost_per_1m_usd=cfg.llm_input_cost_per_1m_usd,
+            output_cost_per_1m_usd=cfg.llm_output_cost_per_1m_usd,
+        )
+
+    if selected == "ollama":
+        if cfg.llm_api_key.strip() and cfg.llm_api_key.strip() != "your-api-key-here":
+            return OpenAICompatibleLLMClient(
+                base_url=cfg.llm_base_url,
+                model_name=model_name or cfg.model_name,
+                api_key=cfg.llm_api_key.strip(),
+                timeout_seconds=cfg.agent_timeout_seconds,
+                provider="openai_compatible",
+                max_retries=cfg.llm_max_retries,
+                input_cost_per_1m_usd=cfg.llm_input_cost_per_1m_usd,
+                output_cost_per_1m_usd=cfg.llm_output_cost_per_1m_usd,
+            )
+        target_model = model_name or cfg.model_name
+        found_model = (
+            ollama_probe(cfg.llm_base_url, target_model) if ollama_probe is not None else None
+        )
+        if found_model is not None:
+            return OpenAICompatibleLLMClient(
+                base_url=cfg.llm_base_url,
+                model_name=found_model,
+                api_key="ollama",
+                timeout_seconds=cfg.agent_timeout_seconds,
+                provider="ollama",
+                max_retries=cfg.llm_max_retries,
+            )
+        if allow_fallback:
+            return DeterministicOfflineLLMClient()
+        raise ProviderUnavailableError(
+            f"Ollama model {target_model!r} not available at {cfg.llm_base_url}."
+        )
+
+    if allow_fallback:
+        return DeterministicOfflineLLMClient()
+    raise ProviderUnavailableError(f"Unsupported LLM provider: {selected!r}")
 
 
 class DeterministicOfflineLLMClient:
@@ -131,6 +675,7 @@ class DeterministicOfflineLLMClient:
     def __init__(self, model_name: str = "deterministic-offline-v1") -> None:
         """Initialize offline grounded decision synthesizer."""
         self.model_name = model_name
+        self.provider = "deterministic_offline"
 
     async def complete(
         self,
@@ -383,7 +928,12 @@ class DeterministicOfflineLLMClient:
         return LLMResponse(
             content=json.dumps(decision),
             model=self.model_name,
+            provider=self.provider,
             latency_ms=elapsed_ms,
+            prompt_tokens=0,
+            completion_tokens=0,
+            total_tokens=0,
+            estimated_cost_usd=0.0,
         )
 
     async def stream(self, messages: list[Message]) -> AsyncIterator[str]:

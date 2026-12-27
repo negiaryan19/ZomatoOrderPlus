@@ -157,7 +157,12 @@ class LLMResponse(BaseModel):
         content: Raw text or JSON string response.
         tool_calls: Optional list of tool calls requested by the model.
         model: Underlying model identifier.
+        provider: Provider identifier (e.g., ``ollama``, ``openai``, ``anthropic``, ``gemini``, ``deterministic_offline``).
         latency_ms: Provider round-trip latency in milliseconds.
+        prompt_tokens: Input/prompt token count reported by the provider (0 if offline/unreported).
+        completion_tokens: Output/completion token count reported by the provider.
+        total_tokens: Total token count reported by the provider.
+        estimated_cost_usd: Estimated API cost in USD (``0.0`` for local/offline).
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -165,7 +170,12 @@ class LLMResponse(BaseModel):
     content: str
     tool_calls: list[ToolCall] = Field(default_factory=list)
     model: str = ""
+    provider: str = ""
     latency_ms: float = Field(default=0.0, ge=0.0)
+    prompt_tokens: int = Field(default=0, ge=0)
+    completion_tokens: int = Field(default=0, ge=0)
+    total_tokens: int = Field(default=0, ge=0)
+    estimated_cost_usd: float = Field(default=0.0, ge=0.0)
 
 
 class ResolutionDecision(BaseModel):

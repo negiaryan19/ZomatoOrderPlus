@@ -29,6 +29,18 @@ class AgentState(TypedDict, total=False):
     step_count: int
     max_steps: int
     tool_calls: list[dict[str, object]]
+    tool_error: str
+
+    # LLM telemetry & provenance
+    provider_name: str
+    model_name: str
+    execution_mode: str
+    prompt_tokens: int
+    completion_tokens: int
+    total_tokens: int
+    llm_latency_ms: float
+    estimated_cost_usd: float
+    failed_attempts: int
 
     # Final output structures
     decision: dict[str, object]
