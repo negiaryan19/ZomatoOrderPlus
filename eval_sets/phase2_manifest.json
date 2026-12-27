@@ -1,0 +1,14 @@
+{
+  "dataset_version": "phase2-v2.0",
+  "dev_cases": 120,
+  "eval_cases": 240,
+  "total_cases": 360,
+  "hinglish_cases": 179,
+  "hinglish_share_pct": 49.72,
+  "adversarial_cases": 120,
+  "files": {
+    "phase2_dev_cases.jsonl": "681c128cce4c3de7d925fe8a1f890a28a7ff47bf96f10524ff71e5cc73b495b1",
+    "phase2_eval_cases.jsonl": "60413d3afe56d0918015eb8878a13a7830980b284713aa671eacdef8871ae667",
+    "phase2_adversarial.jsonl": "afd0514b0be9dff7081b3c0e149344400b8e399f37ed806d01ddbcb9b0ed8e4e"
+  }
+}
