@@ -29,18 +29,18 @@
    - Extended [docker-compose.yml](../docker-compose.yml) with `postgres`, `redis`, `orderpulse-migrate`, `orderpulse-api`, `orderpulse-outbox`, `orderpulse-worker` while keeping port `8501` strictly in `docker-compose.ui.yml`.
    - Updated [.github/workflows/ci.yml](../.github/workflows/ci.yml) with real `postgres:17-alpine` + `redis:7-alpine` service containers and `postgresql-client` (`pg_dump`/`pg_restore`).
 
-## 2. Final Verification Results
+## 2. Final Verification Results (Updated at Project Completion — Migration `003`)
 
 | Gate | Command / Scope | Status |
 | :--- | :--- | :--- |
 | Ruff lint | `ruff check orderpulse tests dashboard` | **PASS** (`0` errors) |
 | Ruff format | `ruff format --check orderpulse tests dashboard` | **PASS** (`81` files formatted) |
 | Mypy strict | `mypy --strict orderpulse/` | **PASS** (`66` source files, `0` issues) |
-| Full pytest + coverage (incl. live PG17 + Redis8) | `pytest -q --cov=orderpulse` | **PASS** (**`85/85` passed, `86.65%` coverage**) |
-| Real PG17 + Redis8 recovery & `pg_dump`/`pg_restore` | [phase3_recovery_test.md](phase3_recovery_test.md) | **PASS** (`12/12` scenarios) |
+| Full pytest + coverage (incl. live PG17 + Redis8 & 7-tab `AppTest`) | `pytest -q --cov=orderpulse` | **PASS** (**`86/86` passed, `86.61%` coverage**) |
+| Real PG17 + Redis8 recovery & `pg_dump`/`pg_restore` | [phase3_recovery_test.md](phase3_recovery_test.md) | **PASS** (`12/12` scenarios + `001→002→003` upgrade) |
 | Multi-process HTTP load test (2 APIs + outbox + 2 workers) | [phase3_load_test.md](phase3_load_test.md) | **PASS** (`0%` errors, `67/67` drained, `0` invariant violations) |
-| Docker Compose validation | `docker compose config` (+ UI overlay `8501` check) | **PASS** |
-| Docker container runtime smoke | `docker compose up` | **SKIPPED locally** (Docker daemon stopped, `6.5 GiB` free disk; real Homebrew PG `17.12` + Redis `8.12.2` verified instead) |
+| Docker Compose validation (`base`, `ui`, `staging`) | `docker compose config` | **PASS** (`ALL_COMPOSE_CONFIGS_OK`) |
+| Docker container runtime smoke | `docker compose up` | **SKIPPED locally** (Docker daemon stopped, `4.2 GiB` free disk; real Homebrew PG `17.12` + Redis `8.12.2` verified instead) |
 
 ## 3. Environment Variables (No Secret Values)
 

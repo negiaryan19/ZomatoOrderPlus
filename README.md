@@ -65,11 +65,16 @@ Phase 2 verification: `ruff check` (`0` errors), `ruff format --check` (`70` fil
 - **Concurrency & Idempotency:** Scoped `(operation_scope, idempotency_key)` leases + canonical request fingerprints + single-transaction commit across ledger/escalation, idempotency, financial audit, outbox, notifications, and background jobs.
 - **Durable Jobs & Notifications:** Transactional outbox publisher (`orderpulse outbox`) + Redis Streams worker (`orderpulse worker`) with `queued`/`running`/`retrying`/`succeeded`/`failed` states, lease recovery, DLQ retry, and `local_recording` adapter (sends NO real customer messages).
 - **Observability & Ops:** `/v1/health/live`, `/v1/health/ready`, operator-authenticated `/v1/ops/{status,jobs,jobs/{id}/retry,notifications}`, low-cardinality Prometheus metrics, [prometheus_alerts.yml](ops/prometheus_alerts.yml), and 7th dashboard tab `"Phase 3: Production Ops"`.
-- **Verified (Real PostgreSQL 17.12 + Redis 8.12.2):** `85/85` tests passed (`86.65%` coverage), `ruff`/`mypy --strict` (`66` files) clean, `2` APIs + `1` outbox + `2` workers load test `0%` errors (`P95 2.42 ms` risk seq, `241.54 ms` distinct offline agent, `42.81 ms` replay, `67/67` drained, `0` invariant violations).
+- **Verified (Real PostgreSQL 17.12 + Redis 8.12.2):** `86/86` tests passed (`86.61%` coverage), `ruff`/`mypy --strict` (`66` files) clean, migrations `001→002→003` (`agent_feedback`), `2` APIs + `1` outbox + `2` workers load test `0%` errors (`P95 2.42 ms` risk seq, `241.54 ms` distinct offline agent, `42.81 ms` replay, `67/67` drained, `0` invariant violations), and all 3 Compose configs validated (`base`, `ui`, `deploy/docker-compose.staging.yml`).
+- **Operational Completion:** Operator-authenticated `/v1/ops/audit` & `POST/GET /v1/ops/feedback` (PII-masked, persisted in SQLite & PostgreSQL), live Drift/Shadow monitoring in `"Phase 3: Production Ops"` tab, and `PYTHONPATH=.` portable `Makefile` dashboard launch.
 
 ```bash
 # Phase 3 local startup (Docker Compose)
 docker compose -f docker-compose.yml -f docker-compose.ui.yml up --build
+
+# Hardened staging config check (copy deploy/.env.staging.example -> deploy/.env.staging first)
+docker compose --env-file deploy/.env.staging \
+  -f docker-compose.yml -f deploy/docker-compose.staging.yml config -q
 
 # Or run migrations / outbox / worker directly against PostgreSQL + Redis
 orderpulse db migrate
@@ -79,6 +84,8 @@ orderpulse worker
 ```
 
 ## Presentation & Demo Materials
+
+- [Project Completion Audit](reports/project_completion_audit.md) · [Project Completion Report](reports/project_completion_report.md) · [Deployment Verification](reports/deployment_verification.md) · [Staging & Release Guide](docs/deployment/staging_and_release.md)
 
 - [Phase 3 Audit](reports/phase3_audit.md) · [Phase 3 Production Reliability](reports/phase3_production_reliability.md) · [Recovery Test](reports/phase3_recovery_test.md) · [Load Test](reports/phase3_load_test.md)
 
