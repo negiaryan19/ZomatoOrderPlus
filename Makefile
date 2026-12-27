@@ -1,7 +1,7 @@
 .PHONY: install dev-data data rag-index train eval live-eval shadow-eval drift serve dashboard test lint format typecheck check clean all
 
-PYTHON := .venv/bin/python
-UV := uv
+PYTHON ?= .venv/bin/python
+UV ?= uv
 
 install:
 	$(UV) pip install -e ".[dev,ui]"
@@ -36,7 +36,7 @@ serve:
 	$(PYTHON) -m uvicorn orderpulse.api.main:app --host 0.0.0.0 --port 8000
 
 dashboard:
-	.venv/bin/streamlit run dashboard/app.py --server.port 8501
+	PYTHONPATH=. $(PYTHON) -m streamlit run dashboard/app.py --server.port 8501
 
 test:
 	$(PYTHON) -m pytest -q --cov=orderpulse
