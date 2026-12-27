@@ -13,6 +13,11 @@ coverage.xml
 
 # Secrets
 .env
+.env.*
+!.env.example
+deploy/.env.staging
+deploy/.env.*
+!deploy/.env.staging.example
 
 # Raw & large temporary data
 data/raw/*.csv

@@ -902,3 +902,91 @@ def test_sqlite_feedback_parity_and_dashboard_7_tabs_smoke(tmp_path: Path) -> No
     assert "Phase 2: LLM & Eval Suite" in tab_labels
     assert "Phase 3: Production Ops" in tab_labels
     assert len(tab_labels) == 7
+
+
+@pytestmark_pg
+def test_pool_recovers_after_terminated_backend_and_safe_rollback() -> None:
+    """Verify pool check_connection evicts killed backends and _safe_rollback ignores dead sockets."""
+    from orderpulse.persistence.postgres import _safe_rollback
+
+    class _DeadConn:
+        closed = True
+        broken = False
+
+        def rollback(self) -> None:
+            raise AssertionError("rollback must not be called on closed connection")
+
+    _safe_rollback(_DeadConn())  # type: ignore[arg-type]
+
+    _reset_public_schema(PG_URL)
+    apply_postgres_migrations(PG_URL)
+    repo = PostgresLedgerRepository(PG_URL, min_size=1, max_size=2)
+    try:
+        assert repo.ping() == (True, "ok")
+        # Forcefully terminate all other sessions to simulate PostgreSQL restart/failover
+        with psycopg.connect(PG_URL, autocommit=True) as admin, admin.cursor() as cur:
+            cur.execute(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                "WHERE datname = current_database() AND pid <> pg_backend_pid()"
+            )
+        # Next repository operation must transparently reconnect via check_connection
+        job_id = repo.enqueue_eval_job(payload={"suite": "invariant_check"}, max_attempts=1)
+        assert job_id.startswith("JOB-")
+        assert repo.ping() == (True, "ok")
+    finally:
+        repo.close()
+
+
+def test_worker_startup_survives_transient_broker_outage() -> None:
+    """Verify JobWorker.run_forever retries ensure_group inside its loop instead of crashing."""
+    from unittest.mock import MagicMock
+
+    class _FlakyStartBroker:
+        def __init__(self) -> None:
+            self.ensure_calls = 0
+
+        def ensure_group(self) -> None:
+            self.ensure_calls += 1
+            if self.ensure_calls == 1:
+                raise ConnectionError("redis temporarily unreachable")
+
+        def ping(self, timeout_s: float = 1.5) -> tuple[bool, str]:
+            return True, "ok"
+
+        def publish(self, **kwargs: object) -> str:
+            return "1-0"
+
+        def consume(
+            self, *, consumer_name: str, count: int = 10, block_ms: int = 500
+        ) -> list[BrokerMessage]:
+            return []
+
+        def claim_stale(
+            self, *, consumer_name: str, min_idle_ms: int = 30_000, count: int = 10
+        ) -> list[BrokerMessage]:
+            return []
+
+        def ack(self, stream_id: str) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+    fake_repo = MagicMock()
+    fake_repo.reclaim_expired_jobs.return_value = []
+    fake_repo.claim_due_retry_jobs.return_value = []
+    broker = _FlakyStartBroker()
+    worker = JobWorker(
+        fake_repo, broker, LocalRecordingNotificationAdapter(), worker_id="w-flaky-start"
+    )
+    orig_consume = broker.consume
+
+    def _consume_then_stop(
+        *, consumer_name: str, count: int = 10, block_ms: int = 500
+    ) -> list[BrokerMessage]:
+        worker.stop()
+        return orig_consume(consumer_name=consumer_name, count=count, block_ms=block_ms)
+
+    broker.consume = _consume_then_stop  # type: ignore[method-assign]
+    worker.run_forever()
+    assert broker.ensure_calls == 2
