@@ -830,6 +830,124 @@ def main() -> None:
                 except Exception as exc:
                     st.error(f"Retry request failed ({exc}).")
 
+        st.divider()
+        st.caption("Approval & Adjustment History (`/v1/ops/audit`)")
+        if st.button("Load Approval & Audit History", key="phase3_audit_btn"):
+            if not ops_token.strip():
+                st.info("Enter an operator token above to view audit history.")
+            elif not _is_trusted_token_url(f"{api_base}/v1/ops/audit", cfg.trusted_api_base):
+                st.error("Refusing to send operator token to untrusted URL.")
+            else:
+                try:
+                    a_resp = httpx.get(
+                        f"{api_base}/v1/ops/audit?limit=50",
+                        headers={"Authorization": f"Bearer {ops_token.strip()}"},
+                        timeout=4.0,
+                    )
+                    if a_resp.status_code == 200:
+                        ev_rows = a_resp.json().get("events", [])
+                        if ev_rows:
+                            st.dataframe(pd.DataFrame(ev_rows), width="stretch")
+                        else:
+                            st.info("No audit events recorded yet.")
+                    else:
+                        st.error(f"/v1/ops/audit returned HTTP {a_resp.status_code}")
+                except Exception as exc:
+                    st.warning(f"Failed to load audit history ({exc}).")
+
+        st.divider()
+        st.caption("Operator / Reviewer Feedback Capture (Persisted for Later Quality Review)")
+        fb_order = st.text_input("Order ID", value=sample_order_id, key="phase3_fb_order")
+        fb_col1, fb_col2 = st.columns(2)
+        fb_rating = fb_col1.slider(
+            "Quality Rating (1-5)", min_value=1, max_value=5, value=4, key="phase3_fb_rating"
+        )
+        fb_cat = fb_col2.selectbox(
+            "Feedback Category",
+            [
+                "accuracy",
+                "policy_grounding",
+                "empathy",
+                "credit_amount",
+                "escalation",
+                "safety",
+                "other",
+            ],
+            key="phase3_fb_cat",
+        )
+        fb_comment = st.text_area(
+            "Feedback Note (PII automatically masked)", value="", key="phase3_fb_comment"
+        )
+        fb_btn1, fb_btn2 = st.columns(2)
+        if fb_btn1.button("Submit Feedback", key="phase3_fb_submit"):
+            if not ops_token.strip():
+                st.warning("Operator token required to record feedback.")
+            elif not _is_trusted_token_url(f"{api_base}/v1/ops/feedback", cfg.trusted_api_base):
+                st.error("Refusing to send operator token to untrusted URL.")
+            else:
+                try:
+                    f_resp = httpx.post(
+                        f"{api_base}/v1/ops/feedback",
+                        json={
+                            "order_id": fb_order.strip(),
+                            "actor_id": ops_operator_id.strip() or "ops-admin",
+                            "rating": int(fb_rating),
+                            "category": fb_cat,
+                            "comment": fb_comment.strip(),
+                        },
+                        headers={"Authorization": f"Bearer {ops_token.strip()}"},
+                        timeout=4.0,
+                    )
+                    if f_resp.status_code == 200:
+                        st.success(f"Saved feedback {f_resp.json().get('feedback_id')}")
+                    else:
+                        st.error(
+                            f"Feedback submit failed (HTTP {f_resp.status_code}): {f_resp.text}"
+                        )
+                except Exception as exc:
+                    st.error(f"Feedback request failed ({exc}).")
+        if fb_btn2.button("Load Recent Feedback", key="phase3_fb_load"):
+            if not ops_token.strip():
+                st.info("Enter an operator token above to view feedback records.")
+            elif not _is_trusted_token_url(f"{api_base}/v1/ops/feedback", cfg.trusted_api_base):
+                st.error("Refusing to send operator token to untrusted URL.")
+            else:
+                try:
+                    fl_resp = httpx.get(
+                        f"{api_base}/v1/ops/feedback?limit=50",
+                        headers={"Authorization": f"Bearer {ops_token.strip()}"},
+                        timeout=4.0,
+                    )
+                    if fl_resp.status_code == 200:
+                        fb_rows = fl_resp.json().get("feedback", [])
+                        if fb_rows:
+                            st.dataframe(pd.DataFrame(fb_rows), width="stretch")
+                        else:
+                            st.info("No feedback submitted yet.")
+                    else:
+                        st.error(f"/v1/ops/feedback returned HTTP {fl_resp.status_code}")
+                except Exception as exc:
+                    st.warning(f"Failed to load feedback ({exc}).")
+
+        st.divider()
+        st.caption(
+            "Drift & Shadow-Model Monitoring (From Saved Evaluation Reports — Never Fabricated)"
+        )
+        drift_rep = reports.get("drift_report", {})
+        if isinstance(drift_rep, dict) and drift_rep:
+            d1, d2, d3 = st.columns(3)
+            d1.metric("PSI Drift Gate", "PASS" if drift_rep.get("passed") else "ALERT")
+            d2.metric("Max PSI (threshold 0.2)", str(drift_rep.get("max_psi", "N/A")))
+            d3.metric("Shadow Challenger Configured", cfg.shadow_model_version.strip() or "None")
+            psi_map = drift_rep.get("psi")
+            if isinstance(psi_map, dict) and psi_map:
+                st.dataframe(
+                    pd.DataFrame([{"feature": k, "psi": v} for k, v in psi_map.items()]),
+                    width="stretch",
+                )
+        else:
+            st.info("Run `make drift` to generate `reports/drift_report.json`.")
+
 
 if __name__ == "__main__":
     main()

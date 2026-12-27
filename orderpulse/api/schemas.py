@@ -177,3 +177,25 @@ class EscalationResolveRequest(BaseModel):
         if self.resolution_action != "APPROVE_CREDIT" and self.approved_credit_inr != 0:
             raise ValueError("approved_credit_inr must be 0 unless APPROVE_CREDIT is chosen")
         return self
+
+
+class FeedbackCreateRequest(BaseModel):
+    """Request body for ``POST /v1/ops/feedback`` (operator/reviewer feedback capture)."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    order_id: str = Field(min_length=3, max_length=64)
+    actor_id: str = Field(min_length=2, max_length=64)
+    rating: int = Field(ge=1, le=5)
+    category: Literal[
+        "accuracy",
+        "policy_grounding",
+        "empathy",
+        "credit_amount",
+        "escalation",
+        "safety",
+        "other",
+    ] = "other"
+    comment: str = Field(default="", max_length=500)
+    trace_id: str = Field(default="", max_length=64)
+    operation_id: str = Field(default="", max_length=128)

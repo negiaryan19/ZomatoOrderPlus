@@ -121,9 +121,9 @@ def test_migrations_fresh_upgrade_checksum_and_constraints(tmp_path: Path) -> No
             """
         )
 
-    # 2. Upgrade cleanly from v1 -> v2
-    assert apply_postgres_migrations(PG_URL) == ["002"]
-    assert get_schema_version(PG_URL) == "002"
+    # 2. Upgrade cleanly from v1 -> v2 -> v3
+    assert apply_postgres_migrations(PG_URL) == ["002", "003"]
+    assert get_schema_version(PG_URL) == "003"
     # Re-run is a no-op
     assert apply_postgres_migrations(PG_URL) == []
 
@@ -759,6 +759,32 @@ def test_api_health_readiness_degraded_and_ops_endpoints_auth() -> None:
                 ).status_code
                 == 200
             )
+            assert (
+                client.get(
+                    "/v1/ops/audit", headers={"Authorization": "Bearer test-op-token-xyz"}
+                ).status_code
+                == 200
+            )
+            # Feedback capture requires operator token, masks PII, and persists in PostgreSQL
+            assert client.post("/v1/ops/feedback", json={}).status_code == 401
+            fb_post = client.post(
+                "/v1/ops/feedback",
+                json={
+                    "order_id": "ZMT-BLR-20260615-000901",
+                    "actor_id": "ops-reviewer-1",
+                    "rating": 5,
+                    "category": "policy_grounding",
+                    "comment": "Good grounding, call 9876543210 if follow-up needed",
+                },
+                headers={"Authorization": "Bearer test-op-token-xyz"},
+            )
+            assert fb_post.status_code == 200
+            fb_body = fb_post.json()
+            assert "9876543210" not in fb_body["comment"] and "[PHONE]" in fb_body["comment"]
+            fb_list = client.get(
+                "/v1/ops/feedback", headers={"Authorization": "Bearer test-op-token-xyz"}
+            )
+            assert fb_list.status_code == 200 and fb_list.json()["total"] == 1
 
             # Prometheus metrics contain low-cardinality Phase 3 gauges without PII labels
             metrics_text = client.get("/metrics").text
@@ -849,3 +875,30 @@ def test_transient_notification_retry_exhaustion_and_recovery(tmp_path: Path) ->
         worker.close()
         broker.close()
         repo.close()
+
+
+def test_sqlite_feedback_parity_and_dashboard_7_tabs_smoke(tmp_path: Path) -> None:
+    """Verify SQLite feedback capture PII redaction and Streamlit AppTest renders all 7 tabs cleanly."""
+    from streamlit.testing.v1 import AppTest
+
+    sq = SQLiteLedgerRepository(tmp_path / "fb.db")
+    try:
+        rec = sq.record_feedback(
+            order_id="ZMT-BLR-20260615-000999",
+            actor_id="qa-user",
+            rating=4,
+            category="empathy",
+            comment="Helpful reply; customer wrote mail test@example.com",
+        )
+        assert "test@example.com" not in str(rec["comment"]) and "[EMAIL]" in str(rec["comment"])
+        rows = sq.list_feedback(limit=10)
+        assert len(rows) == 1 and rows[0]["feedback_id"] == rec["feedback_id"]
+    finally:
+        sq.close()
+
+    at = AppTest.from_file(str(Path("dashboard/app.py").resolve())).run(timeout=25)
+    assert len(at.exception) == 0
+    tab_labels = [t.label for t in at.tabs]
+    assert "Phase 2: LLM & Eval Suite" in tab_labels
+    assert "Phase 3: Production Ops" in tab_labels
+    assert len(tab_labels) == 7

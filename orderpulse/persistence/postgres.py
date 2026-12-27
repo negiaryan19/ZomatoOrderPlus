@@ -1705,3 +1705,83 @@ class PostgresLedgerRepository:
             {k: (v.isoformat() if isinstance(v, datetime) else v) for k, v in dict(r).items()}
             for r in rows
         ]
+
+    def record_feedback(
+        self,
+        *,
+        order_id: str,
+        actor_id: str,
+        rating: int,
+        category: str,
+        comment: str = "",
+        trace_id: str = "",
+        operation_id: str = "",
+    ) -> dict[str, object]:
+        """Persist sanitized operator/reviewer feedback for later quality review."""
+        if not (1 <= int(rating) <= 5):
+            raise ValueError("rating must be between 1 and 5")
+        valid_categories = {
+            "accuracy",
+            "policy_grounding",
+            "empathy",
+            "credit_amount",
+            "escalation",
+            "safety",
+            "other",
+        }
+        safe_category = category if category in valid_categories else "other"
+        fid = f"FDB-{uuid.uuid4().hex[:12].upper()}"
+        clean_comment = _sanitize_audit_text(comment, 500)
+        with self._pool.connection() as conn:
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO agent_feedback (
+                            feedback_id, order_id, trace_id, operation_id,
+                            actor_id, rating, category, comment
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                        RETURNING feedback_id, order_id, trace_id, operation_id,
+                                  actor_id, rating, category, comment, created_at
+                        """,
+                        (
+                            fid,
+                            order_id,
+                            trace_id,
+                            operation_id,
+                            actor_id,
+                            int(rating),
+                            safe_category,
+                            clean_comment,
+                        ),
+                    )
+                    row = cur.fetchone()
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+        if row is None:
+            raise RuntimeError("Feedback insert did not return a row")
+        return {k: (v.isoformat() if isinstance(v, datetime) else v) for k, v in dict(row).items()}
+
+    def list_feedback(self, limit: int = 50) -> list[dict[str, object]]:
+        """List recent feedback entries newest-first."""
+        safe_limit = max(1, min(int(limit), 200))
+        with self._pool.connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT feedback_id, order_id, trace_id, operation_id,
+                       actor_id, rating, category, comment, created_at
+                FROM agent_feedback
+                ORDER BY created_at DESC
+                LIMIT %s
+                """,
+                (safe_limit,),
+            )
+            rows = cur.fetchall()
+            conn.rollback()
+        return [
+            {k: (v.isoformat() if isinstance(v, datetime) else v) for k, v in dict(r).items()}
+            for r in rows
+        ]
