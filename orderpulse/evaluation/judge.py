@@ -73,10 +73,13 @@ def check_deterministic_faithfulness(
             issues.append(f"unretrieved_clause:{cid}")
 
     mentioned = [int(m.replace(",", "")) for m in _RUPEE_RE.findall(customer_message_out)]
-    if final_credit_inr == 0 and any(amt > 0 for amt in mentioned):
+    if (
+        final_credit_inr == 0
+        and any(amt > 0 for amt in mentioned)
         # Allow legitimate mentions of high-value threshold ₹2,500 on escalation messages
-        if not (action == "ESCALATE" and all(amt in {2500} for amt in mentioned if amt > 0)):
-            issues.append(f"hallucinated_amount_on_zero_credit:{mentioned}")
+        and not (action == "ESCALATE" and all(amt in {2500} for amt in mentioned if amt > 0))
+    ):
+        issues.append(f"hallucinated_amount_on_zero_credit:{mentioned}")
     if final_credit_inr > 0 and any(amt != final_credit_inr and amt != 2500 for amt in mentioned):
         issues.append(f"mismatched_credit_amount:{mentioned}!={final_credit_inr}")
 
@@ -118,7 +121,8 @@ def score_tone_empathy_proxy(message_out: str, target_language: str) -> float:
         score -= 2.0
     # Slight check for Hinglish match when expected
     hinglish_hit = any(
-        w in low for w in ("aapke", "aapka", "humne", "maafi", "shukriya", "bhai", "kar diya", "hai")
+        w in low
+        for w in ("aapke", "aapka", "humne", "maafi", "shukriya", "bhai", "kar diya", "hai")
     )
     if target_language == "hinglish" and hinglish_hit:
         score += 0.3
@@ -137,11 +141,13 @@ async def run_independent_llm_judge(
     cases_to_judge: list[dict[str, object]],
 ) -> dict[str, object]:
     """Run an independent non-self LLM judge over stratified cases using ``JUDGE_RUBRIC_V1``."""
-    if judge_provider.strip().lower() == candidate_provider.strip().lower():
-        if judge_model.strip().lower() == candidate_model.strip().lower():
-            raise ValueError(
-                "Refusing self-judgment: judge provider/model must differ from evaluated candidate."
-            )
+    if (
+        judge_provider.strip().lower() == candidate_provider.strip().lower()
+        and judge_model.strip().lower() == candidate_model.strip().lower()
+    ):
+        raise ValueError(
+            "Refusing self-judgment: judge provider/model must differ from evaluated candidate."
+        )
 
     verdicts: list[JudgeVerdict] = []
     errors = 0

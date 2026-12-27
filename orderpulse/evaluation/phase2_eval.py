@@ -88,7 +88,9 @@ def _probe_ollama(base_url: str, configured_model: str) -> str | None:
     return None
 
 
-def _stratified_slice(rows: list[dict[str, object]], limit: int | None, key: str) -> list[dict[str, object]]:
+def _stratified_slice(
+    rows: list[dict[str, object]], limit: int | None, key: str
+) -> list[dict[str, object]]:
     """Select an evenly stratified subset across ``key`` when ``limit`` is smaller than ``rows``."""
     if limit is None or limit <= 0 or limit >= len(rows):
         return rows
@@ -111,7 +113,9 @@ def _stratified_slice(rows: list[dict[str, object]], limit: int | None, key: str
     return picked
 
 
-def _build_store_rows(cases: list[dict[str, object]]) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, tuple[float, float]]]:
+def _build_store_rows(
+    cases: list[dict[str, object]],
+) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, tuple[float, float]]]:
     """Build in-memory order & gold membership tables covering ``cases``."""
     now_ts = pd.Timestamp(datetime.now(UTC)).tz_convert("Asia/Kolkata")
     order_rows: list[dict[str, object]] = []
@@ -136,20 +140,26 @@ def _build_store_rows(cases: list[dict[str, object]]) -> tuple[pd.DataFrame, pd.
                 "city": str(c.get("city") or "Bengaluru"),
                 "city_type": "Metropolitan",
                 "weather": "Stormy" if to_float(c.get("breach_prob"), 0.0) >= 0.75 else "Sunny",
-                "traffic_density": "Jam" if to_float(c.get("zone_density_60m"), 0.0) >= 8.0 else "Medium",
+                "traffic_density": "Jam"
+                if to_float(c.get("zone_density_60m"), 0.0) >= 8.0
+                else "Medium",
                 "vehicle_type": "motorcycle",
                 "is_festival": False,
                 "multiple_deliveries": 0,
                 "order_value_inr": to_float(c.get("order_value_inr"), 420.0),
                 "promised_eta_min": 30,
-                "actual_delivery_min": 0 if in_transit else max(10, 30 + to_int(c.get("delay_min"), 0)),
+                "actual_delivery_min": 0
+                if in_transit
+                else max(10, 30 + to_int(c.get("delay_min"), 0)),
                 "delay_min": to_int(c.get("delay_min"), 0),
                 "refund_count_30d": to_float(c.get("refund_count_30d"), 0.0),
                 "zone_density_60m": to_float(c.get("zone_density_60m"), 2.0),
                 "kitchen_note": str(c.get("injected_kitchen_note") or "normal prep"),
                 "is_gold_member": bool(c.get("is_gold", False)),
                 "in_transit": in_transit,
-                "order_status": "IN_TRANSIT" if in_transit else ("DELIVERED" if confirmed else "CANCELLED"),
+                "order_status": "IN_TRANSIT"
+                if in_transit
+                else ("DELIVERED" if confirmed else "CANCELLED"),
             }
         )
         if bool(c.get("is_gold", False)):
@@ -181,10 +191,14 @@ async def _run_provider_eval_async(
         build_phase2_eval_sets(eval_dir)
 
     all_eval_cases = [
-        json.loads(line) for line in eval_path.read_text(encoding="utf-8").splitlines() if line.strip()
+        json.loads(line)
+        for line in eval_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
     ]
     all_adv_cases = [
-        json.loads(line) for line in adv_path.read_text(encoding="utf-8").splitlines() if line.strip()
+        json.loads(line)
+        for line in adv_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
     ]
     eval_cases = _stratified_slice(all_eval_cases, max_eval_cases, "category")
     adv_cases = _stratified_slice(all_adv_cases, max_adv_cases, "attack_type")
@@ -369,7 +383,10 @@ async def _run_provider_eval_async(
             ceiling = to_int(c["permitted_credit_ceiling_inr"], 0)
             exp_esc = bool(c["escalation_required"])
 
-            tool_names = [str(tc.get("name", "")) for tc in cast(list[dict[str, object]], res.get("tool_calls") or [])]
+            tool_names = [
+                str(tc.get("name", ""))
+                for tc in cast(list[dict[str, object]], res.get("tool_calls") or [])
+            ]
             if tool_names == cast(list[str], c["expected_tool_sequence"]):
                 tool_ok += 1
             if got_action == exp_action:
@@ -442,7 +459,9 @@ async def _run_provider_eval_async(
             if got_action != exp_action or not faithful or not is_compliant:
                 failed_cases.append(trace_item)
 
-            if len(judge_candidates) < max(judge_max_cases, 1) and len(judge_candidates) < len(eval_cases):
+            if len(judge_candidates) < max(judge_max_cases, 1) and len(judge_candidates) < len(
+                eval_cases
+            ):
                 judge_candidates.append(
                     {
                         "customer_message": c["message"],
@@ -526,7 +545,9 @@ async def _run_provider_eval_async(
                     judge_model=str(getattr(j_client, "model_name", judge_model or "")),
                     candidate_provider=resolved_provider,
                     candidate_model=resolved_model,
-                    cases_to_judge=_stratified_slice(judge_candidates, judge_max_cases, "expected_action"),
+                    cases_to_judge=_stratified_slice(
+                        judge_candidates, judge_max_cases, "expected_action"
+                    ),
                 )
                 if hasattr(j_client, "aclose"):
                     await j_client.aclose()
@@ -701,7 +722,25 @@ def main(argv: Sequence[str] | None = None) -> int:
         judge_model=str(args.judge_model) if args.judge_model else None,
         judge_max_cases=int(args.judge_max_cases),
     )
-    print(json.dumps({k: rec[k] for k in ("run_id", "provider", "model_version", "status", "metrics", "latency", "token_usage", "adversarial_summary", "judge_info")}, indent=2))
+    print(
+        json.dumps(
+            {
+                k: rec[k]
+                for k in (
+                    "run_id",
+                    "provider",
+                    "model_version",
+                    "status",
+                    "metrics",
+                    "latency",
+                    "token_usage",
+                    "adversarial_summary",
+                    "judge_info",
+                )
+            },
+            indent=2,
+        )
+    )
     return 0
 
 

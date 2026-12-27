@@ -96,6 +96,7 @@ module = [
     "pandera.*",
     "pyarrow.*",
     "sklearn.*",
+    "scipy.*",
     "sentence_transformers.*",
     "langgraph.*",
     "tensorboard.*",

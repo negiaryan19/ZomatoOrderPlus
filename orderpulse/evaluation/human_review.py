@@ -165,7 +165,9 @@ def compute_human_auto_agreement(csv_path: Path) -> dict[str, object]:
 
     corr = [float(r["score_correctness_1_5"]) for r in reviewed]
     emp = [float(r["score_empathy_1_5"]) for r in reviewed]
-    clr = [float(r["score_clarity_1_5"]) for r in reviewed if r.get("score_clarity_1_5", "").strip()]
+    clr = [
+        float(r["score_clarity_1_5"]) for r in reviewed if r.get("score_clarity_1_5", "").strip()
+    ]
     pol = [float(r["score_policy_grounding_1_5"]) for r in reviewed]
     auto_tone = [
         float(r["auto_tone_proxy_1_5"])

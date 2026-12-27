@@ -13,7 +13,9 @@ from typing import cast
 from orderpulse.agent.prompts import SYSTEM_PROMPT_V1
 
 
-def compute_prompt_version(prompt_text: str = SYSTEM_PROMPT_V1, label: str = "SYSTEM_PROMPT_V1") -> str:
+def compute_prompt_version(
+    prompt_text: str = SYSTEM_PROMPT_V1, label: str = "SYSTEM_PROMPT_V1"
+) -> str:
     """Return human-readable label paired with truncated SHA-256 of the prompt text."""
     digest = hashlib.sha256(prompt_text.encode("utf-8")).hexdigest()[:12]
     return f"{label}:{digest}"
@@ -157,6 +159,4 @@ def load_phase2_runs(runs_dir: Path) -> list[dict[str, object]]:
     raw = json.loads(index_path.read_text(encoding="utf-8"))
     if not isinstance(raw, list):
         return []
-    return list(
-        reversed([cast(dict[str, object], item) for item in raw if isinstance(item, dict)])
-    )
+    return list(reversed([cast(dict[str, object], item) for item in raw if isinstance(item, dict)]))

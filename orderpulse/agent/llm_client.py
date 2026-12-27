@@ -555,17 +555,14 @@ class GeminiLLMClient:
 
 
 def build_llm_client(
-    cfg: "Settings",
+    cfg: Settings,
     provider: str | None = None,
     *,
     model_name: str | None = None,
     allow_fallback: bool = True,
     ollama_probe: Callable[[str, str], str | None] | None = None,
 ) -> (
-    OpenAICompatibleLLMClient
-    | AnthropicLLMClient
-    | GeminiLLMClient
-    | "DeterministicOfflineLLMClient"
+    OpenAICompatibleLLMClient | AnthropicLLMClient | GeminiLLMClient | DeterministicOfflineLLMClient
 ):
     """Instantiate configured LLM provider; never silently substitute when ``allow_fallback=False``."""
     selected = (provider or cfg.llm_provider or "ollama").strip().lower()
