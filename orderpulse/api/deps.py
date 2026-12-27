@@ -12,8 +12,7 @@ from fastapi import Request
 from orderpulse.agent.graph import ResolutionAgentGraph
 from orderpulse.agent.guardrails import InjectionGuard
 from orderpulse.agent.llm_client import (
-    DeterministicOfflineLLMClient,
-    OpenAICompatibleLLMClient,
+    build_llm_client,
 )
 from orderpulse.agent.storage import SQLiteLedgerRepository
 from orderpulse.agent.tools import AgentToolkit, OrderStore
@@ -68,27 +67,17 @@ def _select_llm_client(
     cfg: Settings,
     llm_client_override: LLMClient | None = None,
 ) -> LLMClient:
-    """Select override, keyed OpenAI-compatible, pulled local Ollama, or deterministic fallback."""
+    """Select override, configured provider (OpenAI/Anthropic/Gemini/Ollama), or deterministic fallback."""
     if llm_client_override is not None:
         return llm_client_override
-    if cfg.llm_api_key and cfg.llm_api_key != "your-api-key-here":
-        return OpenAICompatibleLLMClient(
-            base_url=cfg.llm_base_url,
-            model_name=cfg.model_name,
-            api_key=cfg.llm_api_key,
-            timeout_seconds=cfg.agent_timeout_seconds,
-        )
-    if cfg.llm_provider.strip().lower() == "ollama":
-        found_model = _probe_ollama_model(cfg.llm_base_url, cfg.model_name)
-        if found_model is not None:
-            _logger.info("ollama_live_model_selected", model=found_model)
-            return OpenAICompatibleLLMClient(
-                base_url=cfg.llm_base_url,
-                model_name=found_model,
-                api_key="ollama",
-                timeout_seconds=cfg.agent_timeout_seconds,
-            )
-    return DeterministicOfflineLLMClient()
+
+    def _logged_probe(base_url: str, configured_model: str) -> str | None:
+        found = _probe_ollama_model(base_url, configured_model)
+        if found is not None:
+            _logger.info("ollama_live_model_selected", model=found)
+        return found
+
+    return build_llm_client(cfg, allow_fallback=True, ollama_probe=_logged_probe)
 
 
 def _build_note_cache(

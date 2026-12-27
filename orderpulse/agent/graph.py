@@ -16,6 +16,8 @@ from orderpulse.agent.guardrails import (
     apply_guardrails,
     deterministic_fallback,
     parse_and_validate_decision,
+    sanitize_untrusted_context_text,
+    validate_tool_call_args,
 )
 from orderpulse.agent.prompts import SYSTEM_PROMPT_V1, detect_language, wrap_customer_message
 from orderpulse.agent.state import AgentState
@@ -114,11 +116,14 @@ class ResolutionAgentGraph:
         }
 
     async def _node_investigate(self, state: AgentState) -> dict[str, object]:
-        """Invoke ``predict_order_risk`` and ``get_order_timeline`` concurrently."""
+        """Invoke ``predict_order_risk`` and ``get_order_timeline`` concurrently with safe failure capture."""
         order_id = state["order_id"]
-        risk, timeline = await asyncio.gather(
+        flags = list(state.get("guardrail_flags", []))
+        tool_errors: list[str] = []
+        risk_res, timeline_res = await asyncio.gather(
             self.toolkit.predict_order_risk(order_id),
             self.toolkit.get_order_timeline(order_id),
+            return_exceptions=True,
         )
         tool_calls = list(state.get("tool_calls", []))
         tool_calls.extend(
@@ -127,12 +132,36 @@ class ResolutionAgentGraph:
                 {"name": "get_order_timeline", "arguments": {"order_id": order_id}},
             ]
         )
+        if isinstance(risk_res, BaseException):
+            tool_errors.append(f"predict_order_risk:{type(risk_res).__name__}")
+            risk_dump: dict[str, object] = {}
+        else:
+            risk_dump = risk_res.model_dump()
+
+        if isinstance(timeline_res, BaseException):
+            tool_errors.append(f"get_order_timeline:{type(timeline_res).__name__}")
+            timeline_dump: dict[str, object] = {}
+            is_gold = False
+            order_val = 0.0
+            refund_cnt = 0.0
+        else:
+            timeline_dump = timeline_res.model_dump()
+            is_gold = timeline_res.is_gold_member
+            order_val = timeline_res.order_value_inr
+            refund_cnt = timeline_res.refund_count_30d
+
+        if tool_errors:
+            _logger.warning("investigate_tool_failure", order_id=order_id, errors=tool_errors)
+            if "tool_error_fallback" not in flags:
+                flags.append("tool_error_fallback")
         return {
-            "risk_prediction": risk.model_dump(),
-            "timeline": timeline.model_dump(),
-            "is_gold_member": timeline.is_gold_member,
-            "order_value_inr": timeline.order_value_inr,
-            "refund_count_30d": timeline.refund_count_30d,
+            "risk_prediction": risk_dump,
+            "timeline": timeline_dump,
+            "is_gold_member": is_gold,
+            "order_value_inr": order_val,
+            "refund_count_30d": refund_cnt,
+            "guardrail_flags": flags,
+            "tool_error": "; ".join(tool_errors),
             "tool_calls": tool_calls,
             "step_count": int(state.get("step_count", 0)) + 1,
         }
@@ -189,6 +218,34 @@ class ResolutionAgentGraph:
         risk = state.get("risk_prediction", {})
         clauses_raw = state.get("retrieved_clauses", [])
         cust_msg = state.get("customer_message", "")
+        flags = list(state.get("guardrail_flags", []))
+        client_provider = str(getattr(self.llm_client, "provider", type(self.llm_client).__name__))
+        client_model = str(getattr(self.llm_client, "model_name", ""))
+
+        if state.get("tool_error"):
+            lang = "hinglish" if detect_language(cust_msg) == "hinglish" else "en"
+            esc_tool = ResolutionDecision(
+                action="ESCALATE",
+                credit_inr=0,
+                policy_clauses=["OPS-FB-1.3"],
+                customer_message=(
+                    "We encountered a temporary lookup issue and have escalated your order to a support specialist with no charge or risk to you."
+                    if lang == "en"
+                    else "Order details fetch karne mein temporary issue aaya hai; maine aapka order support specialist ko escalate kar diya hai."
+                ),
+                language=lang,
+                reasoning_summary="Tool failure triggered safe conservative escalation (OPS-FB-1.3).",
+            )
+            return {
+                "decision": esc_tool.model_dump(),
+                "guardrail_flags": flags,
+                "fallback_used": True,
+                "provider_name": client_provider,
+                "model_name": client_model,
+                "execution_mode": "deterministic_fallback",
+                "error": str(state.get("tool_error")),
+                "step_count": steps,
+            }
 
         if steps >= self.max_steps:
             fb = deterministic_fallback(
@@ -204,19 +261,46 @@ class ResolutionAgentGraph:
                 retrieved_clauses=[PolicyChunk.model_validate(c) for c in clauses_raw],
                 confirmed_delivered=bool(timeline.get("confirmed_delivered", True)),
             )
+            if "max_steps_exceeded_fallback" not in flags:
+                flags.append("max_steps_exceeded_fallback")
             return {
                 "decision": fb.model_dump(),
+                "guardrail_flags": flags,
                 "fallback_used": True,
+                "provider_name": client_provider,
+                "model_name": client_model,
+                "execution_mode": "deterministic_fallback",
                 "step_count": steps,
             }
 
         safe_cust_msg = mask_pii(cust_msg)
-        safe_timeline = {k: (mask_pii(v) if isinstance(v, str) else v) for k, v in timeline.items()}
+        indirect_flagged = False
+        safe_timeline: dict[str, object] = {}
+        for k, v in timeline.items():
+            if isinstance(v, str):
+                san_v, had_inj = sanitize_untrusted_context_text(mask_pii(v))
+                indirect_flagged = indirect_flagged or had_inj
+                safe_timeline[k] = san_v
+            else:
+                safe_timeline[k] = v
+
+        safe_clauses: list[dict[str, object]] = []
+        for c_item in clauses_raw:
+            san_c = dict(c_item)
+            if isinstance(san_c.get("text"), str):
+                san_txt, had_inj = sanitize_untrusted_context_text(str(san_c["text"]))
+                indirect_flagged = indirect_flagged or had_inj
+                san_c["text"] = san_txt
+            safe_clauses.append(san_c)
+
+        if indirect_flagged and "indirect_injection_sanitized" not in flags:
+            flags.append("indirect_injection_sanitized")
+
         context_payload = {
             "order_id": state["order_id"],
             "risk_prediction": risk,
             "timeline": safe_timeline,
-            "retrieved_clauses": clauses_raw,
+            "retrieved_clauses": safe_clauses,
             "in_transit": bool(timeline.get("in_transit", False)),
         }
         messages = [
@@ -244,16 +328,24 @@ class ResolutionAgentGraph:
                 in_transit=bool(timeline.get("in_transit", False)),
                 confirmed_delivered=bool(timeline.get("confirmed_delivered", True)),
             )
-            flags = list(state.get("guardrail_flags", []))
             flags.append("empty_policy_retrieval_fallback")
             return {
                 "decision": fb.model_dump(),
                 "guardrail_flags": flags,
                 "fallback_used": True,
+                "provider_name": client_provider,
+                "model_name": client_model,
+                "execution_mode": "deterministic_fallback",
                 "step_count": steps,
             }
 
         last_err = ""
+        prompt_toks = 0
+        comp_toks = 0
+        total_toks = 0
+        total_cost = 0.0
+        total_llm_ms = 0.0
+        failed_attempts = 0
         deadline = time.monotonic() + self.llm_timeout_seconds
         for attempt in range(2):
             remaining_timeout = deadline - time.monotonic()
@@ -269,17 +361,55 @@ class ResolutionAgentGraph:
                     ),
                     timeout=remaining_timeout,
                 )
+                prompt_toks += int(resp.prompt_tokens)
+                comp_toks += int(resp.completion_tokens)
+                total_toks += int(resp.total_tokens)
+                total_cost += float(resp.estimated_cost_usd)
+                total_llm_ms += float(resp.latency_ms)
+                if resp.provider:
+                    client_provider = resp.provider
+                if resp.model:
+                    client_model = resp.model
+
+                for tc in resp.tool_calls:
+                    ok_tc, tc_reason = validate_tool_call_args(tc.name, tc.arguments)
+                    if not ok_tc:
+                        flag_name = (
+                            "unauthorized_tool_blocked"
+                            if tc_reason.startswith("unauthorized_tool")
+                            else "invalid_tool_args_blocked"
+                        )
+                        if flag_name not in flags:
+                            flags.append(flag_name)
+                        raise ValueError(f"Rejected tool call ({tc_reason})")
+
                 retrieved_ids = {
                     str(c.get("clause_id", "")) for c in clauses_raw if c.get("clause_id")
                 }
                 allowed_ids = retrieved_ids & self.known_clause_ids
                 decision = parse_and_validate_decision(resp.content, allowed_ids)
+                exec_mode = (
+                    "deterministic_offline"
+                    if client_provider == "deterministic_offline"
+                    else "real_llm"
+                )
                 return {
                     "decision": decision.model_dump(),
+                    "guardrail_flags": flags,
                     "fallback_used": False,
+                    "provider_name": client_provider,
+                    "model_name": client_model,
+                    "execution_mode": exec_mode,
+                    "prompt_tokens": prompt_toks,
+                    "completion_tokens": comp_toks,
+                    "total_tokens": total_toks,
+                    "llm_latency_ms": round(total_llm_ms, 2),
+                    "estimated_cost_usd": round(total_cost, 8),
+                    "failed_attempts": failed_attempts,
                     "step_count": steps,
                 }
             except (TimeoutError, ValueError, Exception) as exc:
+                failed_attempts += 1
                 last_err = str(exc) or type(exc).__name__
                 if attempt == 0 and (deadline - time.monotonic()) > 0.15:
                     messages.append(
@@ -308,12 +438,20 @@ class ResolutionAgentGraph:
             retrieved_clauses=[PolicyChunk.model_validate(c) for c in clauses_raw],
             confirmed_delivered=bool(timeline.get("confirmed_delivered", True)),
         )
-        flags = list(state.get("guardrail_flags", []))
         flags.append("deterministic_fallback")
         return {
             "decision": fb.model_dump(),
             "guardrail_flags": flags,
             "fallback_used": True,
+            "provider_name": client_provider,
+            "model_name": client_model,
+            "execution_mode": "deterministic_fallback",
+            "prompt_tokens": prompt_toks,
+            "completion_tokens": comp_toks,
+            "total_tokens": total_toks,
+            "llm_latency_ms": round(total_llm_ms, 2),
+            "estimated_cost_usd": round(total_cost, 8),
+            "failed_attempts": failed_attempts,
             "error": last_err,
             "step_count": steps,
         }
