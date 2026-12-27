@@ -10,19 +10,27 @@ _TRACE_ID_CTX: ContextVar[str] = ContextVar("trace_id", default="")
 
 _PHONE_PATTERN = re.compile(r"(?<!\d)(?:\+?91[\s-]?|0)?[6-9]\d{4}[\s-]?\d{5}(?!\d)")
 _EMAIL_PATTERN = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_BEARER_PATTERN = re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._\-+/=]{8,}")
+_DSN_CRED_PATTERN = re.compile(r"((?:postgres(?:ql)?|redis(?:s)?)://[^:/\s]+:)([^@\s]+)(@)")
+_API_KEY_PATTERN = re.compile(
+    r"\b(sk-ant-[A-Za-z0-9_\-]{12,}|sk-[A-Za-z0-9_\-]{16,}|AIza[0-9A-Za-z_\-]{16,})\b"
+)
 
 
 def mask_pii(text: str) -> str:
-    """Redact phone numbers and email addresses before logging or LLM submission.
+    """Redact phone numbers, emails, bearer tokens, API keys, and DSN passwords before logging.
 
     Args:
         text: Input customer or log text.
 
     Returns:
-        Sanitized text with PII replaced by ``[PHONE]`` and ``[EMAIL]`` tokens.
+        Sanitized text with sensitive values replaced by redaction placeholders.
     """
     masked = _PHONE_PATTERN.sub("[PHONE]", text)
-    return _EMAIL_PATTERN.sub("[EMAIL]", masked)
+    masked = _EMAIL_PATTERN.sub("[EMAIL]", masked)
+    masked = _BEARER_PATTERN.sub(r"\1[REDACTED]", masked)
+    masked = _DSN_CRED_PATTERN.sub(r"\1[REDACTED]\3", masked)
+    return _API_KEY_PATTERN.sub("[API_KEY]", masked)
 
 
 def _redact_event_pii(

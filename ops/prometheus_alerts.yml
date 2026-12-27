@@ -1,0 +1,66 @@
+groups:
+  - name: orderpulse_production_reliability
+    interval: 30s
+    rules:
+      - alert: OrderPulseDatabaseUnavailable
+        expr: probe_success{endpoint="/v1/health/ready"} == 0 or (orderpulse_db_pool_max > 0 and increase(orderpulse_db_tx_errors_total{operation="metrics_scrape"}[2m]) > 3)
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "OrderPulse PostgreSQL database unavailable or failing readiness checks"
+          runbook: "docs/runbooks/phase3_operations.md#database-unavailable"
+
+      - alert: OrderPulseOutboxBacklogHigh
+        expr: orderpulse_outbox_backlog_count > 100 or orderpulse_outbox_oldest_age_seconds > 120
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Transactional outbox backlog growing (pending={{ $value }})"
+          runbook: "docs/runbooks/phase3_operations.md#queue-backlog"
+
+      - alert: OrderPulseWorkerUnavailableOrStalled
+        expr: orderpulse_background_jobs_count{status="queued"} > 20 and increase(orderpulse_background_jobs_count{status="succeeded"}[5m]) == 0
+        for: 3m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Background job queue has waiting jobs with zero completions in 5m"
+          runbook: "docs/runbooks/phase3_operations.md#worker-unavailable"
+
+      - alert: OrderPulseNotificationFailuresRepeated
+        expr: orderpulse_notifications_count{status="failed"} > 5 or increase(orderpulse_job_retries_total[5m]) > 15
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Repeated notification delivery failures or job retries detected"
+          runbook: "docs/runbooks/phase3_operations.md#repeated-notification-failures"
+
+      - alert: OrderPulseElevatedApiErrors
+        expr: (sum(rate(orderpulse_http_requests_total{status=~"5.."}[5m])) / clamp_min(sum(rate(orderpulse_http_requests_total[5m])), 0.001)) > 0.02
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "OrderPulse API 5xx error rate exceeded 2% over 5m"
+          runbook: "docs/runbooks/phase3_operations.md#elevated-fallback-or-api-errors"
+
+      - alert: OrderPulseElevatedAgentFallbacks
+        expr: (sum(rate(orderpulse_agent_fallback_total[5m])) / clamp_min(sum(rate(orderpulse_http_requests_total{endpoint="/v1/agent/resolve"}[5m])), 0.001)) > 0.25
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "OrderPulse agent deterministic fallback rate exceeded 25%"
+          runbook: "docs/runbooks/phase3_operations.md#elevated-fallback-or-api-errors"
+
+      - alert: OrderPulseFinancialInvariantViolation
+        expr: sum(orderpulse_invariant_violations_total) > 0
+        for: 0m
+        labels:
+          severity: page
+        annotations:
+          summary: "CRITICAL: Financial invariant violation detected ({{ $labels.invariant }})"
+          runbook: "docs/runbooks/phase3_operations.md#financial-invariant-violations"

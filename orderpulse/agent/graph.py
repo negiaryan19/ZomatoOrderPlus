@@ -24,7 +24,18 @@ from orderpulse.agent.state import AgentState
 from orderpulse.agent.tools import AgentToolkit
 from orderpulse.core.logging import get_logger, mask_pii, set_trace_id
 from orderpulse.core.protocols import LLMClient
-from orderpulse.core.schemas import Message, PolicyChunk, ResolutionDecision, to_float, to_int
+from orderpulse.core.schemas import (
+    ActionResult,
+    Message,
+    PolicyChunk,
+    ResolutionDecision,
+    to_float,
+    to_int,
+)
+from orderpulse.persistence.postgres import (
+    PostgresLedgerRepository,
+    canonical_request_fingerprint,
+)
 
 _logger = get_logger("orderpulse.agent.graph")
 
@@ -50,6 +61,7 @@ class ResolutionAgentGraph:
         self.audit_log_path = audit_log_path
         self.llm_timeout_seconds = llm_timeout_seconds
         self.max_steps = max_steps
+        self.idempotency_lease_seconds = 30
         self._app = self._build_graph().compile()
 
     def _build_graph(self) -> StateGraph[AgentState]:
@@ -480,9 +492,15 @@ class ResolutionAgentGraph:
         clauses = [PolicyChunk.model_validate(c) for c in state.get("retrieved_clauses", [])]
         timeline = state.get("timeline", {})
         op_id = self._build_operation_id(state)
-        is_same_op_retry = self.toolkit.store.get_committed_credit(op_id) is not None
+        is_same_op_retry = (
+            await asyncio.to_thread(self.toolkit.store.get_committed_credit, op_id) is not None
+        )
         prior_credit = (
-            0 if is_same_op_retry else self.toolkit.store.get_order_credit_total(state["order_id"])
+            0
+            if is_same_op_retry
+            else await asyncio.to_thread(
+                self.toolkit.store.get_order_credit_total, state["order_id"]
+            )
         )
         guarded, new_flags = apply_guardrails(
             decision=raw_dec,
@@ -513,18 +531,8 @@ class ResolutionAgentGraph:
         dec = ResolutionDecision.model_validate(state["decision"])
         trace_id = str(state.get("trace_id", ""))
         op_id = self._build_operation_id(state)
-        customer_id = str(state.get("customer_id", "")) or None
-        res = await self.toolkit.execute_resolution_action(
-            order_id=state["order_id"],
-            action=dec.action,
-            credit_inr=dec.credit_inr,
-            message=dec.customer_message,
-            clause_ids=dec.policy_clauses,
-            language=dec.language,
-            reasoning_summary=dec.reasoning_summary,
-            operation_id=op_id,
-            expected_customer_id=customer_id,
-        )
+        customer_id = str(state.get("customer_id", "")) or ""
+        flags = list(state.get("guardrail_flags", []))
         tool_calls = list(state.get("tool_calls", []))
         tool_calls.append(
             {
@@ -537,7 +545,48 @@ class ResolutionAgentGraph:
                 },
             }
         )
-        flags = list(state.get("guardrail_flags", []))
+
+        # PostgreSQL path: commit ledger/escalation + idempotency + audit + outbox atomically
+        storage = self.toolkit.store.storage
+        if isinstance(storage, PostgresLedgerRepository):
+            idem_key = op_id.split(":", 1)[1] if ":" in op_id else op_id
+            scope = f"agent_resolve:{customer_id}"
+            final_dec, res_dict = await asyncio.to_thread(
+                storage.commit_resolution_bundle,
+                operation_scope=scope,
+                idempotency_key=idem_key,
+                operation_id=op_id,
+                order_id=state["order_id"],
+                customer_id=customer_id,
+                channel=str(state.get("channel", "chat")),
+                decision=dec.model_dump(),
+                guardrail_flags=flags,
+                trace_id=trace_id,
+                model_version=str(state.get("risk_prediction", {}).get("model_version", "")),
+                fallback_used=bool(state.get("fallback_used", False)),
+            )
+            res = ActionResult.model_validate(res_dict)
+            if res.status == "SKIPPED" and "duplicate_order_credit_blocked" not in flags:
+                flags.append("duplicate_order_credit_blocked")
+            return {
+                "decision": final_dec,
+                "action_result": res.model_dump(),
+                "guardrail_flags": flags,
+                "tool_calls": tool_calls,
+                "step_count": int(state.get("step_count", 0)) + 1,
+            }
+
+        res = await self.toolkit.execute_resolution_action(
+            order_id=state["order_id"],
+            action=dec.action,
+            credit_inr=dec.credit_inr,
+            message=dec.customer_message,
+            clause_ids=dec.policy_clauses,
+            language=dec.language,
+            reasoning_summary=dec.reasoning_summary,
+            operation_id=op_id,
+            expected_customer_id=customer_id or None,
+        )
         try:
             await asyncio.to_thread(
                 append_audit_log,
@@ -590,6 +639,70 @@ class ResolutionAgentGraph:
 
         resolved_trace = trace_id or f"tr_{uuid.uuid4().hex[:12]}"
         op_id = self._build_op_id(order_id, customer_id, message, idempotency_key or "")
+        storage = self.toolkit.store.storage
+        if isinstance(storage, PostgresLedgerRepository):
+            idem_key = op_id.split(":", 1)[1] if ":" in op_id else op_id
+            scope = f"agent_resolve:{customer_id}"
+            fingerprint = canonical_request_fingerprint(
+                order_id=order_id,
+                customer_id=customer_id,
+                channel=channel,
+                message=message,
+            )
+            replayed = await asyncio.to_thread(
+                storage.claim_or_replay_operation,
+                operation_scope=scope,
+                idempotency_key=idem_key,
+                operation_id=op_id,
+                order_id=order_id,
+                actor_id=customer_id,
+                request_fingerprint=fingerprint,
+                trace_id=resolved_trace,
+                lease_seconds=self.idempotency_lease_seconds,
+            )
+            if replayed is not None:
+                return {
+                    "trace_id": resolved_trace,
+                    "idempotency_key": idempotency_key or "",
+                    "order_id": order_id,
+                    "customer_id": customer_id,
+                    "channel": channel,
+                    "customer_message": message,
+                    "step_count": 1,
+                    "max_steps": self.max_steps,
+                    "decision": dict(cast(dict[str, object], replayed["decision"])),
+                    "action_result": dict(cast(dict[str, object], replayed["action_result"])),
+                    "guardrail_flags": ["idempotent_operation_replayed"],
+                    "tool_calls": [],
+                    "injection_blocked": False,
+                    "fallback_used": bool(replayed.get("fallback_used", False)),
+                }
+
+            initial_pg: AgentState = {
+                "trace_id": resolved_trace,
+                "idempotency_key": idempotency_key or "",
+                "order_id": order_id,
+                "customer_id": customer_id,
+                "channel": channel,
+                "customer_message": message,
+                "step_count": 0,
+                "max_steps": self.max_steps,
+                "guardrail_flags": [],
+                "tool_calls": [],
+                "injection_blocked": False,
+                "fallback_used": False,
+            }
+            try:
+                return cast(AgentState, await self._app.ainvoke(initial_pg))
+            except Exception as exc:
+                await asyncio.to_thread(
+                    storage.release_failed_operation,
+                    operation_scope=scope,
+                    idempotency_key=idem_key,
+                    error_detail=str(exc) or type(exc).__name__,
+                )
+                raise
+
         committed_op = self.toolkit.store.get_committed_operation(op_id)
         if committed_op is not None:
             replay_state: AgentState = {

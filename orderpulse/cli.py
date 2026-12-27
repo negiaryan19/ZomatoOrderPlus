@@ -67,6 +67,36 @@ def build_parser() -> argparse.ArgumentParser:
     p_load.add_argument("--agent-requests", type=int, default=50)
     p_load.add_argument("--concurrency", type=int, default=20)
 
+    p_db = sub.add_parser("db", help="PostgreSQL schema migrations and SQLite import tooling.")
+    db_sub = p_db.add_subparsers(dest="db_command", required=True)
+    p_mig = db_sub.add_parser("migrate", help="Apply versioned PostgreSQL SQL migrations.")
+    p_mig.add_argument(
+        "--dest", type=str, default=None, help="PostgreSQL DSN (defaults to DATABASE_URL)."
+    )
+    p_mig.add_argument("--target-version", type=str, default=None)
+
+    p_imp = db_sub.add_parser(
+        "import-sqlite",
+        help="Validate and transactionally import SQLite ledger/escalations into PostgreSQL.",
+    )
+    p_imp.add_argument(
+        "--source", type=Path, required=True, help="Path to source SQLite DB (read-only)."
+    )
+    p_imp.add_argument(
+        "--dest", type=str, default=None, help="PostgreSQL DSN (defaults to DATABASE_URL)."
+    )
+    p_imp.add_argument(
+        "--dry-run", action="store_true", help="Validate without modifying destination."
+    )
+
+    p_outbox = sub.add_parser("outbox", help="Run the durable transactional outbox publisher.")
+    p_outbox.add_argument("--once", action="store_true", help="Publish one batch and exit.")
+    p_outbox.add_argument("--publisher-id", type=str, default=None)
+
+    p_worker = sub.add_parser("worker", help="Run the durable Redis Streams background job worker.")
+    p_worker.add_argument("--once", action="store_true", help="Process one poll batch and exit.")
+    p_worker.add_argument("--worker-id", type=str, default=None)
+
     return parser
 
 
@@ -198,6 +228,128 @@ def main(argv: Sequence[str] | None = None, settings: Settings | None = None) ->
                 settings=cfg,
             )
         )
+        return 0
+
+    if args.command == "db":
+        import json
+
+        db_url = str(args.dest or cfg.database_url).strip()
+        if not db_url:
+            raise ValueError("PostgreSQL DSN required via --dest or DATABASE_URL env var.")
+        if args.db_command == "migrate":
+            from orderpulse.persistence.migrations import apply_postgres_migrations
+
+            applied = apply_postgres_migrations(
+                db_url,
+                target_version=str(args.target_version) if args.target_version else None,
+                connect_timeout_s=cfg.db_connect_timeout_seconds,
+            )
+            print(json.dumps({"applied_migrations": applied}, indent=2))
+            return 0
+        if args.db_command == "import-sqlite":
+            from dataclasses import asdict
+
+            from orderpulse.persistence.importer import import_sqlite_to_postgres
+
+            result = import_sqlite_to_postgres(
+                source_path=Path(args.source),
+                database_url=db_url,
+                dry_run=bool(args.dry_run),
+                connect_timeout_s=cfg.db_connect_timeout_seconds,
+            )
+            print(json.dumps(asdict(result), indent=2))
+            return 0 if result.verified else 1
+
+    if args.command == "outbox":
+        import json
+
+        from orderpulse.jobs.broker import RedisStreamBroker
+        from orderpulse.jobs.outbox import OutboxPublisher
+        from orderpulse.persistence.postgres import PostgresLedgerRepository
+
+        if not cfg.database_url.strip() or not cfg.redis_url.strip():
+            raise ValueError("outbox publisher requires both DATABASE_URL and REDIS_URL.")
+        repo = PostgresLedgerRepository(
+            cfg.database_url,
+            min_size=1,
+            max_size=cfg.db_pool_max_size,
+            connect_timeout_s=cfg.db_connect_timeout_seconds,
+            statement_timeout_ms=cfg.db_statement_timeout_ms,
+        )
+        broker = RedisStreamBroker(
+            cfg.redis_url,
+            stream_name=cfg.job_stream_name,
+            consumer_group=cfg.job_consumer_group,
+        )
+        publisher = OutboxPublisher(
+            repo,
+            broker,
+            publisher_id=str(args.publisher_id) if args.publisher_id else None,
+            batch_size=cfg.outbox_batch_size,
+            lease_seconds=cfg.job_lease_seconds,
+            poll_interval_seconds=cfg.outbox_poll_interval_seconds,
+        )
+        try:
+            if args.once:
+                print(json.dumps(publisher.publish_once(), indent=2))
+            else:
+                publisher.run_forever()
+        finally:
+            broker.close()
+            repo.close()
+        return 0
+
+    if args.command == "worker":
+        import json
+
+        from orderpulse.jobs.broker import RedisStreamBroker
+        from orderpulse.jobs.notifications import (
+            DisabledNotificationAdapter,
+            LocalRecordingNotificationAdapter,
+        )
+        from orderpulse.jobs.worker import JobWorker
+        from orderpulse.persistence.postgres import PostgresLedgerRepository
+
+        if not cfg.database_url.strip() or not cfg.redis_url.strip():
+            raise ValueError("worker requires both DATABASE_URL and REDIS_URL.")
+        repo = PostgresLedgerRepository(
+            cfg.database_url,
+            min_size=1,
+            max_size=cfg.db_pool_max_size,
+            connect_timeout_s=cfg.db_connect_timeout_seconds,
+            statement_timeout_ms=cfg.db_statement_timeout_ms,
+        )
+        broker = RedisStreamBroker(
+            cfg.redis_url,
+            stream_name=cfg.job_stream_name,
+            consumer_group=cfg.job_consumer_group,
+        )
+        adapter = (
+            DisabledNotificationAdapter()
+            if cfg.notification_adapter == "disabled"
+            else LocalRecordingNotificationAdapter(
+                cfg.resolve_path(cfg.artifacts_dir) / "local_notifications.jsonl"
+            )
+        )
+        worker = JobWorker(
+            repo,
+            broker,
+            adapter,
+            worker_id=str(args.worker_id) if args.worker_id else None,
+            lease_seconds=cfg.job_lease_seconds,
+            execution_timeout_seconds=cfg.job_execution_timeout_seconds,
+        )
+        try:
+            if args.once:
+                recovered = worker.recover_and_dispatch_due()
+                processed = worker.run_once(block_ms=200, count=10)
+                print(json.dumps({"recovered": recovered, "processed": processed}, indent=2))
+            else:
+                worker.run_forever()
+        finally:
+            worker.close()
+            broker.close()
+            repo.close()
         return 0
 
     parser.print_help()

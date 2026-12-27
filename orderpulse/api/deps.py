@@ -14,13 +14,20 @@ from orderpulse.agent.guardrails import InjectionGuard
 from orderpulse.agent.llm_client import (
     build_llm_client,
 )
-from orderpulse.agent.storage import SQLiteLedgerRepository
+from orderpulse.agent.storage import LedgerRepository, SQLiteLedgerRepository
 from orderpulse.agent.tools import AgentToolkit, OrderStore
 from orderpulse.config import Settings, get_settings
 from orderpulse.core.logging import configure_logging, get_logger
 from orderpulse.core.protocols import LLMClient
+from orderpulse.jobs.broker import RedisStreamBroker
+from orderpulse.jobs.notifications import (
+    DisabledNotificationAdapter,
+    LocalRecordingNotificationAdapter,
+    NotificationAdapter,
+)
 from orderpulse.models.dataset import TEXT_EMBEDDING_DIM, _compute_notes_fingerprint
 from orderpulse.models.registry import ModelRegistry, OrderPulsePredictor
+from orderpulse.persistence.postgres import PostgresLedgerRepository
 from orderpulse.rag.embedder import PolicyEmbedder
 from orderpulse.rag.retriever import HybridRetriever
 
@@ -39,6 +46,8 @@ class AppContainer:
     llm_client: LLMClient
     agent: ResolutionAgentGraph
     shadow_predictor: OrderPulsePredictor | None = None
+    broker: RedisStreamBroker | None = None
+    notification_adapter: NotificationAdapter | None = None
 
 
 def _probe_ollama_model(base_url: str, configured_model: str) -> str | None:
@@ -184,25 +193,53 @@ def create_app_container(
         embedding_model_name=cfg.embedding_model_name,
     )
 
-    ledger_storage = (
-        SQLiteLedgerRepository(artifacts_dir / "orderpulse.db")
-        if cfg.ledger_backend == "sqlite"
-        else None
+    ledger_storage: LedgerRepository | None
+    if cfg.ledger_backend == "postgres":
+        ledger_storage = PostgresLedgerRepository(
+            cfg.database_url,
+            min_size=cfg.db_pool_min_size,
+            max_size=cfg.db_pool_max_size,
+            connect_timeout_s=cfg.db_connect_timeout_seconds,
+            statement_timeout_ms=cfg.db_statement_timeout_ms,
+            auto_migrate=False,
+        )
+    elif cfg.ledger_backend == "sqlite":
+        ledger_storage = SQLiteLedgerRepository(artifacts_dir / "orderpulse.db")
+    else:
+        ledger_storage = None
+
+    legacy_ledger_path = (
+        None if cfg.ledger_backend == "postgres" else (artifacts_dir / "credit_ledger.jsonl")
     )
     store = (
         OrderStore.from_processed_dir(
             processed_dir=processed_dir,
-            ledger_path=artifacts_dir / "credit_ledger.jsonl",
+            ledger_path=legacy_ledger_path,
             allow_synthetic_orders=cfg.allow_synthetic_orders,
             storage=ledger_storage,
         )
         if (processed_dir / "features.parquet").exists()
         else OrderStore(
             features_df=pd.DataFrame(),
-            ledger_path=artifacts_dir / "credit_ledger.jsonl",
+            ledger_path=legacy_ledger_path,
             allow_synthetic_orders=cfg.allow_synthetic_orders,
             storage=ledger_storage,
         )
+    )
+
+    broker: RedisStreamBroker | None = (
+        RedisStreamBroker(
+            cfg.redis_url,
+            stream_name=cfg.job_stream_name,
+            consumer_group=cfg.job_consumer_group,
+        )
+        if cfg.redis_url.strip()
+        else None
+    )
+    notification_adapter: NotificationAdapter = (
+        DisabledNotificationAdapter()
+        if cfg.notification_adapter == "disabled"
+        else LocalRecordingNotificationAdapter(artifacts_dir / "local_notifications.jsonl")
     )
 
     llm_client = _select_llm_client(cfg, llm_client_override=llm_client_override)
@@ -217,12 +254,14 @@ def create_app_container(
         audit_log_path=artifacts_dir / "audit_log.jsonl",
         llm_timeout_seconds=cfg.agent_timeout_seconds,
     )
+    agent.idempotency_lease_seconds = cfg.idempotency_lease_seconds
 
     _logger.info(
         "app_container_initialized",
         model_version=bundle.version,
         policy_clauses=len(retriever.known_clause_ids),
         llm_client=type(llm_client).__name__,
+        ledger_backend=cfg.ledger_backend,
     )
     return AppContainer(
         settings=cfg,
@@ -233,6 +272,8 @@ def create_app_container(
         llm_client=llm_client,
         agent=agent,
         shadow_predictor=shadow_predictor,
+        broker=broker,
+        notification_adapter=notification_adapter,
     )
 
 

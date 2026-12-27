@@ -13,7 +13,7 @@ from typing import Annotated, Literal, cast
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
-from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
+from prometheus_client import CONTENT_TYPE_LATEST, Counter, Gauge, Histogram, generate_latest
 
 from orderpulse.api.deps import AppContainer, create_app_container, get_container
 from orderpulse.api.schemas import (
@@ -33,6 +33,11 @@ from orderpulse.api.schemas import (
 )
 from orderpulse.core.logging import get_logger, get_trace_id, set_trace_id
 from orderpulse.core.schemas import OrderFeatures, RiskPrediction, to_int
+from orderpulse.persistence.errors import (
+    IdempotencyConflictError,
+    OperationInProgressError,
+)
+from orderpulse.persistence.postgres import PostgresLedgerRepository
 
 _logger = get_logger("orderpulse.api.main")
 _DEV_OPERATOR_TOKEN = "orderpulse-local-dev-token"
@@ -56,6 +61,61 @@ _SHADOW_DELAY_DIFF = Histogram(
 _SHADOW_ERRORS = Counter(
     "orderpulse_shadow_errors_total",
     "Errors encountered during non-blocking shadow challenger scoring",
+)
+_DB_POOL_IN_USE = Gauge(
+    "orderpulse_db_pool_in_use",
+    "Number of checked-out PostgreSQL connections",
+)
+_DB_POOL_MAX = Gauge(
+    "orderpulse_db_pool_max",
+    "Maximum configured PostgreSQL pool size",
+)
+_DB_TX_ERRORS = Counter(
+    "orderpulse_db_tx_errors_total",
+    "Database transaction or idempotency failures",
+    ["operation"],
+)
+_AGENT_FALLBACKS = Counter(
+    "orderpulse_agent_fallback_total",
+    "Agent resolutions that triggered deterministic fallback",
+    ["reason"],
+)
+_CREDITS_COMMITTED = Counter(
+    "orderpulse_credits_committed_total",
+    "Wallet credits committed to the durable ledger",
+    ["action_type"],
+)
+_DUP_CREDITS_BLOCKED = Counter(
+    "orderpulse_duplicate_credits_blocked_total",
+    "Duplicate autonomous credit attempts blocked by database/guardrail checks",
+    ["reason"],
+)
+_OUTBOX_BACKLOG = Gauge(
+    "orderpulse_outbox_backlog_count",
+    "Pending transactional outbox events waiting for publication",
+)
+_OUTBOX_OLDEST_AGE = Gauge(
+    "orderpulse_outbox_oldest_age_seconds",
+    "Age in seconds of the oldest pending transactional outbox event",
+)
+_JOB_COUNT_GAUGE = Gauge(
+    "orderpulse_background_jobs_count",
+    "Current durable background job counts by state",
+    ["status"],
+)
+_JOB_RETRIES_GAUGE = Gauge(
+    "orderpulse_job_retries_total",
+    "Cumulative retry count across durable background jobs",
+)
+_NOTIF_COUNT_GAUGE = Gauge(
+    "orderpulse_notifications_count",
+    "Notification delivery ledger counts by status",
+    ["status"],
+)
+_INVARIANT_VIOLATIONS = Gauge(
+    "orderpulse_invariant_violations_total",
+    "Financial invariant violation count by invariant name",
+    ["invariant"],
 )
 
 
@@ -284,6 +344,10 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
             store_close = getattr(app_instance.state.container.store.storage, "close", None)
             if callable(store_close):
                 store_close()
+            broker_obj = getattr(app_instance.state.container, "broker", None)
+            broker_close = getattr(broker_obj, "close", None)
+            if callable(broker_close):
+                broker_close()
 
     application = FastAPI(
         title="OrderPulse API",
@@ -345,9 +409,87 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
             llm_backend=type(ctx.llm_client).__name__,
         )
 
+    @application.get("/v1/health/live")
+    async def health_live(
+        ctx: Annotated[AppContainer, Depends(get_container)],
+    ) -> dict[str, object]:
+        """Liveness probe confirming the API process event loop is responsive."""
+        return {"status": "alive", "uptime_s": round(time.monotonic() - ctx.started_at, 2)}
+
+    @application.get("/v1/health/ready")
+    async def health_ready(ctx: Annotated[AppContainer, Depends(get_container)]) -> JSONResponse:
+        """Readiness probe distinguishing required DB outage (503) from optional broker/notif degradation (200)."""
+        checks: dict[str, dict[str, object]] = {}
+        required_ok = True
+        degraded = False
+
+        storage = ctx.store.storage
+        if isinstance(storage, PostgresLedgerRepository):
+            db_ok, db_detail = await asyncio.to_thread(storage.ping, 2.0)
+            checks["database"] = {"backend": "postgres", "ok": db_ok, "detail": db_detail}
+            if not db_ok:
+                required_ok = False
+        elif storage is not None:
+            checks["database"] = {"backend": "sqlite", "ok": True, "detail": "ok"}
+        else:
+            checks["database"] = {"backend": "jsonl", "ok": True, "detail": "local_jsonl"}
+
+        if ctx.broker is not None:
+            br_ok, br_detail = await asyncio.to_thread(ctx.broker.ping, 1.5)
+            checks["broker"] = {"backend": "redis_streams", "ok": br_ok, "detail": br_detail}
+            if not br_ok:
+                degraded = True
+        else:
+            checks["broker"] = {"backend": "unconfigured", "ok": True, "detail": "optional"}
+
+        if ctx.notification_adapter is not None:
+            n_ok, n_detail = ctx.notification_adapter.health_check()
+            checks["notifications"] = {
+                "adapter": ctx.notification_adapter.name,
+                "ok": n_ok,
+                "detail": n_detail,
+            }
+            if not n_ok:
+                degraded = True
+
+        status_label = "not_ready" if not required_ok else ("degraded" if degraded else "ready")
+        code = 200 if required_ok else 503
+        return JSONResponse(
+            status_code=code,
+            content={
+                "status": status_label,
+                "ledger_backend": ctx.settings.ledger_backend,
+                "checks": checks,
+            },
+        )
+
     @application.get("/metrics")
-    async def metrics() -> Response:
-        """Expose Prometheus request counters and latency histograms."""
+    async def metrics(request: Request) -> Response:
+        """Expose low-cardinality Prometheus counters, gauges, and latency histograms."""
+        ctx: AppContainer | None = getattr(request.app.state, "container", None)
+        if ctx is not None and isinstance(ctx.store.storage, PostgresLedgerRepository):
+            try:
+                snap = await asyncio.to_thread(ctx.store.storage.get_ops_snapshot)
+                pool = cast(dict[str, int], snap.get("pool", {}))
+                _DB_POOL_IN_USE.set(pool.get("pool_in_use", 0))
+                _DB_POOL_MAX.set(pool.get("pool_max", 0))
+                outbox = cast(dict[str, object], snap.get("outbox", {}))
+                _OUTBOX_BACKLOG.set(to_int(outbox.get("pending"), 0))
+                _OUTBOX_OLDEST_AGE.set(float(outbox.get("oldest_pending_age_s") or 0.0))  # type: ignore[arg-type]
+                jobs = cast(dict[str, object], snap.get("jobs", {}))
+                j_counts = cast(dict[str, int], jobs.get("counts", {}))
+                for st_name in ("queued", "running", "retrying", "succeeded", "failed"):
+                    _JOB_COUNT_GAUGE.labels(status=st_name).set(j_counts.get(st_name, 0))
+                _JOB_RETRIES_GAUGE.set(to_int(jobs.get("total_retries"), 0))
+                n_counts = cast(dict[str, int], snap.get("notifications", {}))
+                for st_name in ("queued", "delivered", "failed"):
+                    _NOTIF_COUNT_GAUGE.labels(status=st_name).set(n_counts.get(st_name, 0))
+                invs = cast(dict[str, int], snap.get("financial_invariants", {}))
+                for inv_name, inv_val in invs.items():
+                    _INVARIANT_VIOLATIONS.labels(invariant=inv_name).set(inv_val)
+            except Exception as exc:
+                _DB_TX_ERRORS.labels(operation="metrics_scrape").inc()
+                _logger.warning("metrics_ops_refresh_failed", error=type(exc).__name__)
         return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
     shadow_tasks: set[asyncio.Task[None]] = set()
@@ -453,28 +595,48 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
         trace_id = get_trace_id() or f"tr_{uuid.uuid4().hex[:12]}"
         set_trace_id(trace_id)
 
-        state = await ctx.agent.resolve(
-            order_id=payload.order_id,
-            customer_id=payload.customer_id,
-            channel=payload.channel,
-            message=payload.message,
-            trace_id=trace_id,
-            idempotency_key=payload.idempotency_key,
-        )
+        try:
+            state = await ctx.agent.resolve(
+                order_id=payload.order_id,
+                customer_id=payload.customer_id,
+                channel=payload.channel,
+                message=payload.message,
+                trace_id=trace_id,
+                idempotency_key=payload.idempotency_key,
+            )
+        except IdempotencyConflictError as exc:
+            _DB_TX_ERRORS.labels(operation="idempotency_conflict").inc()
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except OperationInProgressError as exc:
+            _DB_TX_ERRORS.labels(operation="operation_in_progress").inc()
+            raise HTTPException(
+                status_code=409,
+                detail=str(exc),
+                headers={"Retry-After": str(exc.retry_after_s)},
+            ) from exc
+
         decision = state["decision"]
         action_res = state["action_result"]
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-
+        flags = [str(f) for f in state.get("guardrail_flags", [])]
         action_str = str(decision["action"])
+        credit_committed = to_int(action_res["final_credit_inr"])
+        if bool(state.get("fallback_used", False)):
+            _AGENT_FALLBACKS.labels(reason="llm_or_tool_fallback").inc()
+        if "duplicate_order_credit_blocked" in flags:
+            _DUP_CREDITS_BLOCKED.labels(reason="order_already_credited").inc()
+        if credit_committed > 0 and "idempotent_operation_replayed" not in flags:
+            _CREDITS_COMMITTED.labels(action_type="ISSUE_CREDIT").inc()
+
         return AgentResolveResponse(
             decision=cast(
                 "Literal['NOTIFY', 'ISSUE_CREDIT', 'REROUTE_ALERT', 'ESCALATE']", action_str
             ),
-            credit_inr=to_int(action_res["final_credit_inr"]),
+            credit_inr=credit_committed,
             policy_clauses=[str(c) for c in decision["policy_clauses"]],  # type: ignore[attr-defined]
             customer_message=str(decision["customer_message"]),
             escalated=(action_str == "ESCALATE"),
-            guardrail_flags=[str(f) for f in state.get("guardrail_flags", [])],
+            guardrail_flags=flags,
             trace_id=trace_id,
             latency_ms=elapsed_ms,
         )
@@ -545,7 +707,9 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
         """List human-in-the-loop escalation tickets (operator token required)."""
         _authorize_operator(request, ctx)
         safe_limit = max(1, min(limit, 200))
-        raw_tickets = ctx.store.list_escalations(status=status, limit=safe_limit)
+        raw_tickets = await asyncio.to_thread(
+            ctx.store.list_escalations, status=status, limit=safe_limit
+        )
         tickets = [_to_escalation_response(t) for t in raw_tickets]
         return EscalationListResponse(tickets=tickets, total=len(tickets))
 
@@ -563,18 +727,138 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
         """Atomically approve or reject a pending escalation ticket (operator token required)."""
         _authorize_operator(request, ctx)
         try:
-            updated = ctx.store.resolve_escalation(
+            updated = await asyncio.to_thread(
+                ctx.store.resolve_escalation,
                 ticket_id=ticket_id,
                 resolution_action=payload.resolution_action,
                 approved_credit_inr=payload.approved_credit_inr,
                 operator_id=payload.operator_id,
                 note=payload.note,
             )
+            if payload.resolution_action == "APPROVE_CREDIT" and payload.approved_credit_inr > 0:
+                _CREDITS_COMMITTED.labels(action_type="OPERATOR_CREDIT").inc()
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="Escalation ticket not found") from exc
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         return _to_escalation_response(updated)
+
+    @application.get(
+        "/v1/ops/status",
+        dependencies=[Depends(_enforce_rate_limit)],
+    )
+    async def ops_status(
+        request: Request,
+        ctx: Annotated[AppContainer, Depends(get_container)],
+    ) -> dict[str, object]:
+        """Return measured backend, outbox, job, notification, and invariant telemetry (operator auth required)."""
+        _authorize_operator(request, ctx)
+        broker_check = {"backend": "unconfigured", "ok": True, "detail": "optional"}
+        if ctx.broker is not None:
+            br_ok, br_detail = await asyncio.to_thread(ctx.broker.ping, 1.5)
+            broker_check = {"backend": "redis_streams", "ok": br_ok, "detail": br_detail}
+        notif_check = (
+            {
+                "adapter": ctx.notification_adapter.name,
+                "ok": ctx.notification_adapter.health_check()[0],
+                "detail": ctx.notification_adapter.health_check()[1],
+            }
+            if ctx.notification_adapter is not None
+            else {"adapter": "none", "ok": False, "detail": "not_configured"}
+        )
+
+        if isinstance(ctx.store.storage, PostgresLedgerRepository):
+            snap = await asyncio.to_thread(ctx.store.storage.get_ops_snapshot)
+            db_ok, db_detail = await asyncio.to_thread(ctx.store.storage.ping, 1.5)
+            return {
+                **snap,
+                "database_ready": db_ok,
+                "database_detail": db_detail,
+                "broker": broker_check,
+                "notification_adapter": notif_check,
+            }
+        return {
+            "backend": ctx.settings.ledger_backend,
+            "database_ready": True,
+            "database_detail": "ok",
+            "broker": broker_check,
+            "notification_adapter": notif_check,
+            "pool": {},
+            "outbox": {"counts": {}, "pending": 0, "oldest_pending_age_s": 0.0},
+            "jobs": {"counts": {}, "pending": 0, "running": 0, "failed": 0, "total_retries": 0},
+            "notifications": {},
+            "duplicate_credits_blocked": 0,
+            "financial_invariants": {},
+            "recent_errors": [],
+            "note": "Distributed outbox/jobs/DLQ tables are active when LEDGER_BACKEND=postgres.",
+        }
+
+    @application.get(
+        "/v1/ops/jobs",
+        dependencies=[Depends(_enforce_rate_limit)],
+    )
+    async def ops_list_jobs(
+        request: Request,
+        ctx: Annotated[AppContainer, Depends(get_container)],
+        status: Literal["queued", "running", "retrying", "succeeded", "failed"] | None = None,
+        limit: int = 50,
+    ) -> dict[str, object]:
+        """List durable background jobs (operator auth required)."""
+        _authorize_operator(request, ctx)
+        if not isinstance(ctx.store.storage, PostgresLedgerRepository):
+            return {"jobs": [], "total": 0, "backend": ctx.settings.ledger_backend}
+        rows = await asyncio.to_thread(ctx.store.storage.list_jobs, status=status, limit=limit)
+        return {"jobs": rows, "total": len(rows), "backend": "postgres"}
+
+    @application.post(
+        "/v1/ops/jobs/{job_id}/retry",
+        dependencies=[Depends(_enforce_rate_limit)],
+    )
+    async def ops_retry_job(
+        job_id: str,
+        request: Request,
+        ctx: Annotated[AppContainer, Depends(get_container)],
+        operator_id: str = "ops-admin",
+    ) -> dict[str, object]:
+        """Operator-authorized DLQ retry resetting a ``failed`` job back to ``queued``."""
+        _authorize_operator(request, ctx)
+        if not isinstance(ctx.store.storage, PostgresLedgerRepository):
+            raise HTTPException(
+                status_code=400,
+                detail="Durable job retries require LEDGER_BACKEND=postgres",
+            )
+        trace_id = get_trace_id() or ""
+        try:
+            updated = await asyncio.to_thread(
+                ctx.store.storage.retry_failed_job,
+                job_id=job_id,
+                operator_id=operator_id,
+                trace_id=trace_id,
+            )
+            return updated
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Job not found") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @application.get(
+        "/v1/ops/notifications",
+        dependencies=[Depends(_enforce_rate_limit)],
+    )
+    async def ops_list_notifications(
+        request: Request,
+        ctx: Annotated[AppContainer, Depends(get_container)],
+        status: Literal["queued", "delivered", "failed"] | None = None,
+        limit: int = 50,
+    ) -> dict[str, object]:
+        """List notification delivery attempts and outcomes (operator auth required)."""
+        _authorize_operator(request, ctx)
+        if not isinstance(ctx.store.storage, PostgresLedgerRepository):
+            return {"notifications": [], "total": 0, "backend": ctx.settings.ledger_backend}
+        rows = await asyncio.to_thread(
+            ctx.store.storage.list_notifications, status=status, limit=limit
+        )
+        return {"notifications": rows, "total": len(rows), "backend": "postgres"}
 
     return application
 

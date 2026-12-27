@@ -186,7 +186,7 @@ def main() -> None:
         help="Simulated PRD cost reduction on untouched test split (₹95/₹35/₹12).",
     )
 
-    tab_map, tab_risk, tab_agent, tab_escalations, tab_ledger, tab_p2 = st.tabs(
+    tab_map, tab_risk, tab_agent, tab_escalations, tab_ledger, tab_p2, tab_p3 = st.tabs(
         [
             "Zone Risk Heatmap",
             "Live Risk + Conformal Scorer",
@@ -194,6 +194,7 @@ def main() -> None:
             "Escalation Queue",
             "Credit Ledger & Eval Benchmarks",
             "Phase 2: LLM & Eval Suite",
+            "Phase 3: Production Ops",
         ]
     )
 
@@ -703,6 +704,131 @@ def main() -> None:
                         or "Awaiting human reviewer scores in `reports/human_review_template.csv`."
                     )
                 )
+
+    with tab_p3:
+        st.subheader("Phase 3 — Production Reliability & Operational Telemetry")
+        st.caption(
+            "Live measured telemetry fetched directly from `/v1/health/ready` and operator-authenticated `/v1/ops/*` endpoints. "
+            "No placeholder values are shown when API or operator auth is unavailable."
+        )
+        ops_token = st.text_input(
+            "Operator Bearer Token (required for `/v1/ops/*`)",
+            value="",
+            type="password",
+            key="phase3_ops_token",
+        )
+        ops_operator_id = st.text_input(
+            "Operator ID (recorded on job retries)",
+            value="ops-admin",
+            key="phase3_ops_operator_id",
+        )
+
+        if st.button("Refresh Live Readiness & Ops Telemetry", key="phase3_refresh_btn"):
+            try:
+                ready_resp = httpx.get(f"{api_base}/v1/health/ready", timeout=3.0)
+                st.write(f"Readiness HTTP `{ready_resp.status_code}`")
+                st.json(ready_resp.json())
+            except Exception as exc:
+                st.warning(f"API readiness unreachable ({exc}).")
+
+            if not ops_token.strip():
+                st.info(
+                    "Enter an operator token above to inspect `/v1/ops/status`, jobs, and notifications."
+                )
+            elif not _is_trusted_token_url(f"{api_base}/v1/ops/status", cfg.trusted_api_base):
+                st.error(
+                    "Refusing to send operator credentials to an untrusted URL (must match TRUSTED_API_BASE over HTTPS or loopback HTTP)."
+                )
+            else:
+                op_headers = {"Authorization": f"Bearer {ops_token.strip()}"}
+                try:
+                    st_resp = httpx.get(
+                        f"{api_base}/v1/ops/status", headers=op_headers, timeout=4.0
+                    )
+                    if st_resp.status_code != 200:
+                        st.error(
+                            f"/v1/ops/status returned HTTP {st_resp.status_code}: {st_resp.text}"
+                        )
+                    else:
+                        ops_data = st_resp.json()
+                        outbox_info = ops_data.get("outbox", {})
+                        jobs_info = ops_data.get("jobs", {})
+                        notif_info = ops_data.get("notifications", {})
+                        oc1, oc2, oc3, oc4 = st.columns(4)
+                        oc1.metric("Backend", str(ops_data.get("backend", "unknown")))
+                        oc2.metric("Outbox Pending", str(outbox_info.get("pending", 0)))
+                        oc3.metric(
+                            "Jobs Pending / Failed",
+                            f"{jobs_info.get('pending', 0)} / {jobs_info.get('failed', 0)}",
+                        )
+                        oc4.metric(
+                            "Duplicate Credits Blocked",
+                            str(ops_data.get("duplicate_credits_blocked", 0)),
+                        )
+                        nc1, nc2, nc3 = st.columns(3)
+                        nc1.metric("Notif Queued", str(notif_info.get("queued", 0)))
+                        nc2.metric("Notif Delivered", str(notif_info.get("delivered", 0)))
+                        nc3.metric("Total Job Retries", str(jobs_info.get("total_retries", 0)))
+
+                        invs = ops_data.get("financial_invariants", {})
+                        if isinstance(invs, dict) and invs:
+                            st.caption("Financial Invariant Checks (must all equal 0)")
+                            st.json(invs)
+
+                        recent_errs = ops_data.get("recent_errors", [])
+                        if isinstance(recent_errs, list) and recent_errs:
+                            st.caption("Recent Sanitized Operational Errors")
+                            st.dataframe(pd.DataFrame(recent_errs), width="stretch")
+
+                        j_resp = httpx.get(
+                            f"{api_base}/v1/ops/jobs?limit=50", headers=op_headers, timeout=4.0
+                        )
+                        if j_resp.status_code == 200:
+                            j_rows = j_resp.json().get("jobs", [])
+                            st.caption(f"Durable Background Jobs ({len(j_rows)})")
+                            if j_rows:
+                                st.dataframe(pd.DataFrame(j_rows), width="stretch")
+
+                        n_resp = httpx.get(
+                            f"{api_base}/v1/ops/notifications?limit=50",
+                            headers=op_headers,
+                            timeout=4.0,
+                        )
+                        if n_resp.status_code == 200:
+                            n_rows = n_resp.json().get("notifications", [])
+                            st.caption(
+                                f"Notification Delivery Ledger ({len(n_rows)} · local_recording sends NO real messages)"
+                            )
+                            if n_rows:
+                                st.dataframe(pd.DataFrame(n_rows), width="stretch")
+                except Exception as exc:
+                    st.warning(f"Failed to query `/v1/ops/*` ({exc}).")
+
+        retry_job_id = st.text_input(
+            "Failed Job ID to Retry (DLQ)", value="", key="phase3_retry_job_id"
+        )
+        if st.button("Retry Failed Job (Operator Authorized)", key="phase3_retry_btn"):
+            if not ops_token.strip() or not retry_job_id.strip():
+                st.warning("Provide both operator token and failed job_id.")
+            elif not _is_trusted_token_url(
+                f"{api_base}/v1/ops/jobs/{retry_job_id.strip()}/retry",
+                cfg.trusted_api_base,
+            ):
+                st.error("Refusing to send operator token to untrusted URL.")
+            else:
+                try:
+                    r_resp = httpx.post(
+                        f"{api_base}/v1/ops/jobs/{retry_job_id.strip()}/retry",
+                        params={"operator_id": ops_operator_id.strip() or "ops-admin"},
+                        headers={"Authorization": f"Bearer {ops_token.strip()}"},
+                        timeout=4.0,
+                    )
+                    if r_resp.status_code == 200:
+                        st.success(r_resp.json())
+                    else:
+                        st.error(f"Retry returned HTTP {r_resp.status_code}: {r_resp.text}")
+                except Exception as exc:
+                    st.error(f"Retry request failed ({exc}).")
 
 
 if __name__ == "__main__":

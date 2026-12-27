@@ -25,6 +25,8 @@ dependencies = [
     "structlog>=24.1",
     "tenacity>=8.3",
     "prometheus-client>=0.20",
+    "psycopg[binary,pool]>=3.2",
+    "redis>=5.0",
     "tabulate>=0.9",
     "matplotlib>=3.9",
 ]
