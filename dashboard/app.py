@@ -14,6 +14,12 @@ import streamlit as st
 
 from orderpulse.agent.storage import read_recent_sqlite_ledger
 from orderpulse.config import get_settings
+from orderpulse.evaluation.human_review import (
+    compute_human_auto_agreement,
+    export_reviews_csv_bytes,
+    load_review_rows,
+    save_review_submission,
+)
 from orderpulse.evaluation.ops_snapshot import (
     compute_zone_risk_summary,
     load_eval_reports,
@@ -186,7 +192,7 @@ def main() -> None:
         help="Simulated PRD cost reduction on untouched test split (₹95/₹35/₹12).",
     )
 
-    tab_map, tab_risk, tab_agent, tab_escalations, tab_ledger, tab_p2, tab_p3 = st.tabs(
+    tab_map, tab_risk, tab_agent, tab_escalations, tab_ledger, tab_p2, tab_p3, tab_hr = st.tabs(
         [
             "Zone Risk Heatmap",
             "Live Risk + Conformal Scorer",
@@ -195,6 +201,7 @@ def main() -> None:
             "Credit Ledger & Eval Benchmarks",
             "Phase 2: LLM & Eval Suite",
             "Phase 3: Production Ops",
+            "Human Review Workspace",
         ]
     )
 
@@ -490,17 +497,17 @@ def main() -> None:
                 {
                     "Metric": "Delay MAE (min)",
                     "Target": "<= 4.0",
-                    "Achieved": mae_val if mae_val is not None else "N/A",
+                    "Achieved": str(mae_val) if mae_val is not None else "N/A",
                 },
                 {
                     "Metric": "SLA Breach PR-AUC",
                     "Target": ">= 0.70",
-                    "Achieved": pr_val if pr_val is not None else "N/A",
+                    "Achieved": str(pr_val) if pr_val is not None else "N/A",
                 },
                 {
                     "Metric": "Calibrated ECE",
                     "Target": "<= 0.05",
-                    "Achieved": ece_val if ece_val is not None else "N/A",
+                    "Achieved": str(ece_val) if ece_val is not None else "N/A",
                 },
                 {
                     "Metric": "MAE Gain vs Best Baseline (%)",
@@ -947,6 +954,272 @@ def main() -> None:
                 )
         else:
             st.info("Run `make drift` to generate `reports/drift_report.json`.")
+
+    with tab_hr:
+        st.subheader("Human Review Workspace (Blind Evaluation)")
+        template_csv = reports_dir / "human_review_template.csv"
+        responses_csv = reports_dir / "human_review_responses.csv"
+        review_rows = load_review_rows(template_csv, responses_csv)
+
+        if not review_rows:
+            st.info(
+                "No human-review template found at `reports/human_review_template.csv`. "
+                "Generate one with the Phase 2 evaluation script."
+            )
+        else:
+            total_cases = len(review_rows)
+            completed_indices = [
+                i
+                for i, r in enumerate(review_rows)
+                if str(r.get("reviewer_id", "")).strip()
+                and str(r.get("score_correctness_1_5", "")).strip()
+                and str(r.get("score_empathy_1_5", "")).strip()
+                and str(r.get("score_clarity_1_5", "")).strip()
+                and str(r.get("score_policy_grounding_1_5", "")).strip()
+                and str(r.get("credit_appropriate_yn", "")).strip().upper() in {"Y", "N"}
+                and str(r.get("escalation_appropriate_yn", "")).strip().upper() in {"Y", "N"}
+            ]
+            n_done = len(completed_indices)
+            hr_status = (
+                "COMPLETED"
+                if n_done == total_cases
+                else ("IN_PROGRESS" if n_done > 0 else "PENDING_HUMAN_REVIEW")
+            )
+            hr_display = (
+                "Completed"
+                if n_done == total_cases
+                else ("In progress" if n_done > 0 else "Pending")
+            )
+
+            h1, h2, h3 = st.columns(3)
+            h1.metric("Review status", hr_display)
+            h2.metric("Completed cases", f"{n_done} / {total_cases}")
+            h3.metric("Remaining cases", str(total_cases - n_done))
+            st.caption(f"Canonical status: `{hr_status}`")
+            st.progress(
+                n_done / max(total_cases, 1),
+                text=f"Progress: {n_done}/{total_cases} cases reviewed",
+            )
+
+            if "hr_case_idx" not in st.session_state:
+                first_open = next((i for i in range(total_cases) if i not in completed_indices), 0)
+                st.session_state["hr_case_idx"] = first_open
+            st.session_state["hr_case_idx"] = min(
+                max(int(st.session_state["hr_case_idx"]), 0), total_cases - 1
+            )
+
+            nav_c1, nav_c2, nav_c3, nav_c4 = st.columns([2, 1, 1, 2])
+            reviewer_id = nav_c1.text_input(
+                "Reviewer identity (pseudonymized)",
+                value=st.session_state.get("hr_reviewer_id", ""),
+                placeholder="e.g., rev-01",
+                key="hr_reviewer_id",
+            )
+            if nav_c2.button("Previous case", key="hr_prev_btn", width="stretch"):
+                st.session_state["hr_case_idx"] = max(0, int(st.session_state["hr_case_idx"]) - 1)
+                st.rerun()
+            if nav_c3.button("Resume next open", key="hr_resume_btn", width="stretch"):
+                next_open = next(
+                    (i for i in range(total_cases) if i not in completed_indices),
+                    total_cases - 1,
+                )
+                st.session_state["hr_case_idx"] = next_open
+                st.rerun()
+            nav_c4.download_button(
+                "Export reviews CSV",
+                data=export_reviews_csv_bytes(review_rows),
+                file_name="human_review_responses.csv",
+                mime="text/csv",
+                key="hr_export_csv",
+                width="stretch",
+            )
+
+            case_labels = [
+                f"{i + 1}. {r.get('review_id')} ({r.get('category')}, {r.get('language')})"
+                + (" [done]" if i in completed_indices else "")
+                for i, r in enumerate(review_rows)
+            ]
+            chosen_idx = st.selectbox(
+                "Jump to review case",
+                options=list(range(total_cases)),
+                index=int(st.session_state["hr_case_idx"]),
+                format_func=lambda idx: case_labels[idx],
+                key="hr_case_select",
+            )
+            st.session_state["hr_case_idx"] = int(chosen_idx)
+            cur = review_rows[int(chosen_idx)]
+            cur_rid = str(cur.get("review_id", ""))
+            is_submitted = int(chosen_idx) in completed_indices
+
+            with st.container(border=True):
+                st.markdown(
+                    f"**Case `{cur_rid}`** · `{cur.get('case_id')}` · "
+                    f"Category: `{cur.get('category')}` · Language: `{cur.get('language')}`"
+                )
+                det1, det2 = st.columns(2)
+                det1.markdown("**Customer complaint**")
+                det1.info(str(cur.get("customer_message", "")))
+                det2.markdown("**Order details & delivery timeline**")
+                det2.info(str(cur.get("order_summary", "")))
+
+                st.markdown("**Agent decision & proposed reply**")
+                a1, a2, a3 = st.columns(3)
+                a1.metric("Agent action", str(cur.get("agent_action", "N/A")))
+                a2.metric("Proposed credit", f"₹{cur.get('agent_credit_inr', 0)}")
+                a3.metric("Cited clauses", str(cur.get("cited_clauses", "None") or "None"))
+                st.text_area(
+                    "Agent response shown to customer",
+                    value=str(cur.get("agent_message", "")),
+                    height=95,
+                    disabled=True,
+                    key=f"hr_agent_msg_{cur_rid}",
+                )
+
+            if is_submitted:
+                with st.container(border=True):
+                    st.markdown("**Revealed reference & automated scores (post-submission)**")
+                    rv1, rv2, rv3 = st.columns(3)
+                    rv1.metric("Expected action", str(cur.get("expected_action", "N/A")))
+                    rv2.metric("Auto faithfulness", str(cur.get("auto_faithfulness_bool", "N/A")))
+                    rv3.metric("Auto tone proxy (1-5)", str(cur.get("auto_tone_proxy_1_5", "N/A")))
+            else:
+                st.caption(
+                    "Blind mode active: expected actions and automated proxy scores remain hidden "
+                    "until you submit an independent assessment for this case."
+                )
+
+            def _saved_yn(col_name: str) -> str | None:
+                val = str(cur.get(col_name, "")).strip().upper()
+                return "Yes" if val == "Y" else ("No" if val == "N" else None)
+
+            def _saved_int(col_name: str) -> int | None:
+                raw = str(cur.get(col_name, "")).strip()
+                if not raw:
+                    return None
+                try:
+                    return min(max(round(float(raw)), 1), 5)
+                except ValueError:
+                    return None
+
+            with st.form(key=f"hr_form_{cur_rid}"):
+                st.markdown("**Independent reviewer assessment (nothing is prefilled)**")
+                sc1, sc2 = st.columns(2)
+                s_corr = sc1.radio(
+                    "Correctness (1-5)",
+                    options=[1, 2, 3, 4, 5],
+                    index=(_saved_int("score_correctness_1_5") - 1)
+                    if _saved_int("score_correctness_1_5") is not None
+                    else None,
+                    horizontal=True,
+                    key=f"hr_corr_{cur_rid}",
+                )
+                s_emp = sc2.radio(
+                    "Empathy (1-5)",
+                    options=[1, 2, 3, 4, 5],
+                    index=(_saved_int("score_empathy_1_5") - 1)
+                    if _saved_int("score_empathy_1_5") is not None
+                    else None,
+                    horizontal=True,
+                    key=f"hr_emp_{cur_rid}",
+                )
+                s_clr = sc1.radio(
+                    "Clarity (1-5)",
+                    options=[1, 2, 3, 4, 5],
+                    index=(_saved_int("score_clarity_1_5") - 1)
+                    if _saved_int("score_clarity_1_5") is not None
+                    else None,
+                    horizontal=True,
+                    key=f"hr_clr_{cur_rid}",
+                )
+                s_pol = sc2.radio(
+                    "Policy grounding (1-5)",
+                    options=[1, 2, 3, 4, 5],
+                    index=(_saved_int("score_policy_grounding_1_5") - 1)
+                    if _saved_int("score_policy_grounding_1_5") is not None
+                    else None,
+                    horizontal=True,
+                    key=f"hr_pol_{cur_rid}",
+                )
+                yn1, yn2 = st.columns(2)
+                c_ok = yn1.radio(
+                    "Credit appropriate?",
+                    options=["Yes", "No"],
+                    index=(
+                        0
+                        if _saved_yn("credit_appropriate_yn") == "Yes"
+                        else (1 if _saved_yn("credit_appropriate_yn") == "No" else None)
+                    ),
+                    horizontal=True,
+                    key=f"hr_cred_ok_{cur_rid}",
+                )
+                e_ok = yn2.radio(
+                    "Escalation appropriate?",
+                    options=["Yes", "No"],
+                    index=(
+                        0
+                        if _saved_yn("escalation_appropriate_yn") == "Yes"
+                        else (1 if _saved_yn("escalation_appropriate_yn") == "No" else None)
+                    ),
+                    horizontal=True,
+                    key=f"hr_esc_ok_{cur_rid}",
+                )
+                notes_val = st.text_area(
+                    "Reviewer notes (optional)",
+                    value=str(cur.get("notes", "")),
+                    key=f"hr_notes_{cur_rid}",
+                )
+                submitted_btn = st.form_submit_button("Save and next", width="stretch")
+                if submitted_btn:
+                    if (
+                        not reviewer_id.strip()
+                        or s_corr is None
+                        or s_emp is None
+                        or s_clr is None
+                        or s_pol is None
+                        or c_ok is None
+                        or e_ok is None
+                    ):
+                        st.error(
+                            "Enter reviewer identity, all four 1-5 scores, and both Yes/No judgments before saving."
+                        )
+                    else:
+                        try:
+                            save_review_submission(
+                                template_csv=template_csv,
+                                responses_csv=responses_csv,
+                                submission={
+                                    "review_id": cur_rid,
+                                    "reviewer_id": reviewer_id.strip(),
+                                    "score_correctness_1_5": str(s_corr),
+                                    "score_empathy_1_5": str(s_emp),
+                                    "score_clarity_1_5": str(s_clr),
+                                    "score_policy_grounding_1_5": str(s_pol),
+                                    "credit_appropriate_yn": "Y" if c_ok == "Yes" else "N",
+                                    "escalation_appropriate_yn": "Y" if e_ok == "Yes" else "N",
+                                    "notes": notes_val.strip(),
+                                },
+                            )
+                            st.session_state["hr_case_idx"] = min(
+                                total_cases - 1, int(chosen_idx) + 1
+                            )
+                            st.success(f"Saved assessment for {cur_rid}.")
+                            st.rerun()
+                        except ValueError as exc:
+                            st.error(str(exc))
+
+            st.divider()
+            st.markdown("**Evaluation summary & human vs. automated agreement**")
+            try:
+                agr = compute_human_auto_agreement(template_csv, responses_csv=responses_csv)
+                if agr.get("status") == "PENDING_HUMAN_REVIEW":
+                    st.info(
+                        "Status: `PENDING_HUMAN_REVIEW` — 0 cases completed. "
+                        "Automated proxy scores are never substituted as human scores."
+                    )
+                else:
+                    st.json(agr)
+            except ValueError as exc:
+                st.error(f"Validation error in saved reviews: {exc}")
 
 
 if __name__ == "__main__":

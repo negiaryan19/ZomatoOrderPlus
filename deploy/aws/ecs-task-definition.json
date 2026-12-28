@@ -1,0 +1,51 @@
+{
+  "family": "orderpulse-staging",
+  "networkMode": "awsvpc",
+  "requiresCompatibilities": ["FARGATE"],
+  "cpu": "1024",
+  "memory": "2048",
+  "executionRoleArn": "arn:aws:iam::ACCOUNT_ID:role/orderpulse-staging-ecs-exec-role",
+  "taskRoleArn": "arn:aws:iam::ACCOUNT_ID:role/orderpulse-staging-app-role",
+  "containerDefinitions": [
+    {
+      "name": "orderpulse-api",
+      "image": "ACCOUNT_ID.dkr.ecr.ap-south-1.amazonaws.com/orderpulse:IMAGE_TAG",
+      "essential": true,
+      "portMappings": [
+        { "containerPort": 8000, "protocol": "tcp" }
+      ],
+      "command": ["uvicorn", "orderpulse.api.main:app", "--host", "0.0.0.0", "--port", "8000"],
+      "environment": [
+        { "name": "APP_ENV", "value": "production" },
+        { "name": "LEDGER_BACKEND", "value": "postgres" },
+        { "name": "NOTIFICATION_ADAPTER", "value": "local_recording" },
+        { "name": "LLM_PROVIDER", "value": "offline" },
+        { "name": "DB_POOL_MIN_SIZE", "value": "2" },
+        { "name": "DB_POOL_MAX_SIZE", "value": "10" },
+        { "name": "TRUSTED_API_BASE", "value": "https://staging-orderpulse.example.internal" },
+        { "name": "HF_HUB_DISABLE_TELEMETRY", "value": "1" }
+      ],
+      "secrets": [
+        { "name": "DATABASE_URL", "valueFrom": "arn:aws:secretsmanager:ap-south-1:ACCOUNT_ID:secret:orderpulse/staging/database_url" },
+        { "name": "REDIS_URL", "valueFrom": "arn:aws:secretsmanager:ap-south-1:ACCOUNT_ID:secret:orderpulse/staging/redis_url" },
+        { "name": "API_AUTH_TOKEN", "valueFrom": "arn:aws:secretsmanager:ap-south-1:ACCOUNT_ID:secret:orderpulse/staging/api_auth_token" }
+      ],
+      "healthCheck": {
+        "command": ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/v1/health/ready', timeout=3)\""],
+        "interval": 30,
+        "timeout": 5,
+        "retries": 3,
+        "startPeriod": 90
+      },
+      "stopTimeout": 30,
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "/ecs/orderpulse-staging",
+          "awslogs-region": "ap-south-1",
+          "awslogs-stream-prefix": "api"
+        }
+      }
+    }
+  ]
+}

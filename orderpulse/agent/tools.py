@@ -785,6 +785,7 @@ class AgentToolkit:
         k: int = 5,
         section: str | None = None,
         is_gold: bool = False,
+        extra_filters: dict[str, str] | None = None,
     ) -> list[PolicyChunk]:
         """Tool 2: Validate args and run hybrid FAISS+BM25 policy clause retrieval."""
         args = SearchZomatoPolicyRagArgs(
@@ -797,6 +798,11 @@ class AgentToolkit:
             is_gold=is_gold,
         )
         filters: dict[str, str] = {}
+        if extra_filters:
+            # Allow only trusted internal metadata keys (never arbitrary section bypass)
+            for key in ("delay_min", "in_transit", "order_value_inr", "refund_count_30d"):
+                if key in extra_filters and str(extra_filters[key]).strip() != "":
+                    filters[key] = str(extra_filters[key])
         if args.section is not None:
             filters["section"] = args.section
         if args.is_gold:

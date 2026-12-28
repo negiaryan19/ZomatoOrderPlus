@@ -18,6 +18,8 @@ coverage.xml
 deploy/.env.staging
 deploy/.env.*
 !deploy/.env.staging.example
+reports/human_review_responses.csv
+reports/private_reviews/
 
 # Raw & large temporary data
 data/raw/*.csv
@@ -32,6 +34,7 @@ data/processed/*.sha256
 
 # Logs & TensorBoard runs
 runs/
+catboost_info/
 *.log
 artifacts/*.jsonl
 artifacts/*.db

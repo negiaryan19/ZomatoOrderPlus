@@ -209,12 +209,19 @@ async def _run_provider_eval_async(
     git_sha = get_git_commit_sha(cfg.project_root)
 
     # Resolve provider strictly (allow_fallback=False so evaluation never silently substitutes!)
+    effective_cfg = (
+        cfg.model_copy(
+            update={"agent_timeout_seconds": max(cfg.agent_timeout_seconds, llm_timeout_seconds)}
+        )
+        if llm_timeout_seconds is not None and llm_timeout_seconds > 0
+        else cfg
+    )
     try:
         client: LLMClient = (
             llm_client_override
             if llm_client_override is not None
             else build_llm_client(
-                cfg,
+                effective_cfg,
                 provider=provider,
                 model_name=model_name,
                 allow_fallback=False,

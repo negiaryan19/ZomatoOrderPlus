@@ -901,7 +901,8 @@ def test_sqlite_feedback_parity_and_dashboard_7_tabs_smoke(tmp_path: Path) -> No
     tab_labels = [t.label for t in at.tabs]
     assert "Phase 2: LLM & Eval Suite" in tab_labels
     assert "Phase 3: Production Ops" in tab_labels
-    assert len(tab_labels) == 7
+    assert "Human Review Workspace" in tab_labels
+    assert len(tab_labels) == 8
 
 
 @pytestmark_pg

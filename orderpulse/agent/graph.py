@@ -19,7 +19,7 @@ from orderpulse.agent.guardrails import (
     sanitize_untrusted_context_text,
     validate_tool_call_args,
 )
-from orderpulse.agent.prompts import SYSTEM_PROMPT_V1, detect_language, wrap_customer_message
+from orderpulse.agent.prompts import SYSTEM_PROMPT_V2, detect_language, wrap_customer_message
 from orderpulse.agent.state import AgentState
 from orderpulse.agent.tools import AgentToolkit
 from orderpulse.core.logging import get_logger, mask_pii, set_trace_id
@@ -200,12 +200,19 @@ class ResolutionAgentGraph:
         base_msg = (msg.strip() or "proactive delay update")[:220]
         query = " ".join([*query_cues, base_msg])[:300]
 
+        extra_meta = {
+            "delay_min": str(timeline.get("delay_min", "")),
+            "in_transit": "true" if bool(timeline.get("in_transit", False)) else "false",
+            "order_value_inr": str(state.get("order_value_inr", "")),
+            "refund_count_30d": str(refund_cnt),
+        }
         try:
             chunks = await self.toolkit.search_zomato_policy_rag(
                 query=query,
                 k=5,
                 section=None,
                 is_gold=is_gold,
+                extra_filters=extra_meta,
             )
         except Exception as exc:
             _logger.warning("policy_retrieval_error_fallback", error=str(exc))
@@ -308,19 +315,49 @@ class ResolutionAgentGraph:
         if indirect_flagged and "indirect_injection_sanitized" not in flags:
             flags.append("indirect_injection_sanitized")
 
+        compact_risk = {
+            "predicted_delay_min": round(to_float(risk.get("predicted_delay_min"), 0.0), 1),
+            "sla_breach_probability": round(to_float(risk.get("sla_breach_probability"), 0.0), 3),
+            "risk_band": risk.get("risk_band", "LOW"),
+        }
+        compact_timeline_keys = (
+            "order_value_inr",
+            "delay_min",
+            "actual_delivery_min",
+            "promised_eta_min",
+            "is_gold_member",
+            "refund_count_30d",
+            "zone_density_60m",
+            "confirmed_delivered",
+            "picked_up_at",
+            "order_status",
+            "kitchen_note",
+        )
+        compact_timeline = {
+            k: safe_timeline[k] for k in compact_timeline_keys if k in safe_timeline
+        }
+        compact_clauses = [
+            {
+                "clause_id": c.get("clause_id", ""),
+                "section": c.get("section", ""),
+                "max_credit_inr": c.get("max_credit_inr"),
+                "text": str(c.get("text", ""))[:220],
+            }
+            for c in safe_clauses
+        ]
         context_payload = {
             "order_id": state["order_id"],
-            "risk_prediction": risk,
-            "timeline": safe_timeline,
-            "retrieved_clauses": safe_clauses,
+            "risk_prediction": compact_risk,
+            "timeline": compact_timeline,
+            "retrieved_clauses": compact_clauses,
             "in_transit": bool(timeline.get("in_transit", False)),
         }
         messages = [
-            Message(role="system", content=SYSTEM_PROMPT_V1),
+            Message(role="system", content=SYSTEM_PROMPT_V2),
             Message(
                 role="user",
                 content=(
-                    f"<tool_context>\n{json.dumps(context_payload, default=str)}\n</tool_context>\n"
+                    f"<tool_context>\n{json.dumps(context_payload, default=str, separators=(',', ':'))}\n</tool_context>\n"
                     f"{wrap_customer_message(safe_cust_msg)}"
                 ),
             ),
