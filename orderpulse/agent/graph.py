@@ -590,6 +590,7 @@ class ResolutionAgentGraph:
             scope = f"agent_resolve:{customer_id}"
             final_dec, res_dict = await asyncio.to_thread(
                 storage.commit_resolution_bundle,
+                lease_token=state["lease_token"],
                 operation_scope=scope,
                 idempotency_key=idem_key,
                 operation_id=op_id,
@@ -675,6 +676,7 @@ class ResolutionAgentGraph:
             raise LookupError(f"Unknown order_id: {order_id}")
 
         resolved_trace = trace_id or f"tr_{uuid.uuid4().hex[:12]}"
+        lease_token = uuid.uuid4().hex
         op_id = self._build_op_id(order_id, customer_id, message, idempotency_key or "")
         storage = self.toolkit.store.storage
         if isinstance(storage, PostgresLedgerRepository):
@@ -688,6 +690,7 @@ class ResolutionAgentGraph:
             )
             replayed = await asyncio.to_thread(
                 storage.claim_or_replay_operation,
+                lease_token=lease_token,
                 operation_scope=scope,
                 idempotency_key=idem_key,
                 operation_id=op_id,
@@ -716,6 +719,7 @@ class ResolutionAgentGraph:
                 }
 
             initial_pg: AgentState = {
+                "lease_token": lease_token,
                 "trace_id": resolved_trace,
                 "idempotency_key": idempotency_key or "",
                 "order_id": order_id,
@@ -734,6 +738,7 @@ class ResolutionAgentGraph:
             except Exception as exc:
                 await asyncio.to_thread(
                     storage.release_failed_operation,
+                    lease_token=lease_token,
                     operation_scope=scope,
                     idempotency_key=idem_key,
                     error_detail=str(exc) or type(exc).__name__,

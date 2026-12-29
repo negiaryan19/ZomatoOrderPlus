@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import signal
 import threading
 import time
@@ -64,13 +65,42 @@ class JobWorker:
         """Shutdown worker timeout executor."""
         self._executor.shutdown(wait=True, cancel_futures=False)
 
-    def _run_with_timeout(self, fn: Any, timeout_s: float) -> dict[str, object]:
+    def _run_with_timeout(
+        self, fn: Any, timeout_s: float, *, job_id: str, attempt: int
+    ) -> dict[str, object]:
+        """Keep ownership until execution settles; a thread deadline is not cancellation.
+
+        Adapters must enforce their own I/O timeouts and durable event-ID deduplication.
+        Exceeding the budget logs an overrun but never schedules a concurrent retry.
+        """
         future = self._executor.submit(fn)
-        try:
-            res = future.result(timeout=timeout_s)
-            return dict(res) if isinstance(res, dict) else {"result": res}
-        except concurrent.futures.TimeoutError as exc:
-            raise TransientJobError(f"Job exceeded timeout of {timeout_s}s") from exc
+        started = time.monotonic()
+        warned = False
+        while True:
+            try:
+                res = future.result(timeout=max(0.01, self.lease_seconds / 3))
+                return dict(res) if isinstance(res, dict) else {"result": res}
+            except concurrent.futures.TimeoutError:
+                if future.done():
+                    # The adapter itself raised TimeoutError; execution has settled.
+                    raise
+                if not warned and time.monotonic() - started >= timeout_s:
+                    _logger.warning("job_execution_budget_exceeded", job_id=job_id)
+                    warned = True
+                try:
+                    owned = self.repo.renew_job_lease(
+                        job_id,
+                        worker_id=self.worker_id,
+                        attempt=attempt,
+                        lease_seconds=self.lease_seconds,
+                    )
+                except Exception:
+                    owned = False
+                if not owned:
+                    # A running thread cannot be killed. Drain it before accepting work.
+                    with contextlib.suppress(Exception):
+                        future.result()
+                    raise TransientJobError("Job lease lost during execution") from None
 
     def _execute_notification(self, event_id: str, payload: dict[str, object]) -> dict[str, object]:
         existing = self.repo.get_notification_by_event(event_id)
@@ -149,16 +179,23 @@ class JobWorker:
                 result = self._run_with_timeout(
                     lambda: self._execute_notification(event_id, payload),
                     timeout_s=timeout_s,
+                    job_id=job_id,
+                    attempt=attempts,
                 )
             elif job_type == "eval_task":
                 result = self._run_with_timeout(
                     lambda: self._execute_eval_task(payload),
                     timeout_s=timeout_s,
+                    job_id=job_id,
+                    attempt=attempts,
                 )
             else:
                 raise PermanentJobError(f"Unknown job_type '{job_type}'")
 
-            self.repo.mark_job_succeeded(job_id, result)
+            if not self.repo.mark_job_succeeded(
+                job_id, result, worker_id=self.worker_id, attempt=attempts
+            ):
+                return "lease_lost"
             self.broker.ack(msg.stream_id)
             _logger.info(
                 "job_succeeded",
@@ -184,7 +221,11 @@ class JobWorker:
                 error=str(exc) or type(exc).__name__,
                 error_class=err_class,
                 backoff_seconds=backoff_s,
+                worker_id=self.worker_id,
+                attempt=attempts,
             )
+            if new_status == "lease_lost":
+                return new_status
             if job_type == "notification_delivery" and event_id:
                 self.repo.mark_notification_attempt_failed(
                     event_id=event_id,

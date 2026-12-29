@@ -535,6 +535,7 @@ class PostgresLedgerRepository:
         actor_id: str,
         request_fingerprint: str,
         trace_id: str,
+        lease_token: str,
         lease_seconds: int = 30,
     ) -> dict[str, object] | None:
         """Atomically claim an idempotent execution lease or replay committed response.
@@ -561,9 +562,9 @@ class PostgresLedgerRepository:
                         INSERT INTO idempotent_operations (
                             operation_scope, idempotency_key, operation_id, order_id,
                             actor_id, request_fingerprint, status, lease_expires_at,
-                            trace_id, created_at, updated_at
+                            trace_id, created_at, updated_at, lease_token
                         )
-                        VALUES (%s, %s, %s, %s, %s, %s, 'IN_PROGRESS', %s, %s, %s, %s)
+                        VALUES (%s, %s, %s, %s, %s, %s, 'IN_PROGRESS', %s, %s, %s, %s, %s)
                         ON CONFLICT DO NOTHING
                         RETURNING operation_id
                         """,
@@ -578,6 +579,7 @@ class PostgresLedgerRepository:
                             trace_id,
                             now,
                             now,
+                            lease_token,
                         ),
                     )
                     if cur.fetchone() is not None:
@@ -617,11 +619,12 @@ class PostgresLedgerRepository:
                         SET status = 'IN_PROGRESS',
                             lease_expires_at = %s,
                             error_detail = NULL,
+                            lease_token = %s,
                             trace_id = %s,
                             updated_at = %s
                         WHERE operation_scope = %s AND idempotency_key = %s
                         """,
-                        (lease_until, trace_id, now, operation_scope, idempotency_key),
+                        (lease_until, lease_token, trace_id, now, operation_scope, idempotency_key),
                     )
                 conn.commit()
                 return None
@@ -635,6 +638,7 @@ class PostgresLedgerRepository:
         operation_scope: str,
         idempotency_key: str,
         error_detail: str,
+        lease_token: str,
     ) -> None:
         """Mark an ``IN_PROGRESS`` operation as ``FAILED`` so safe retries can proceed."""
         now = datetime.now(UTC)
@@ -651,12 +655,14 @@ class PostgresLedgerRepository:
                         WHERE operation_scope = %s
                           AND idempotency_key = %s
                           AND status = 'IN_PROGRESS'
+                          AND lease_token = %s
                         """,
                         (
                             _sanitize_audit_text(error_detail, 300),
                             now,
                             operation_scope,
                             idempotency_key,
+                            lease_token,
                         ),
                     )
                 conn.commit()
@@ -676,6 +682,7 @@ class PostgresLedgerRepository:
         decision: dict[str, object],
         guardrail_flags: list[str],
         trace_id: str,
+        lease_token: str,
         model_version: str = "",
         fallback_used: bool = False,
         fail_before_commit_hook: Any | None = None,
@@ -706,6 +713,20 @@ class PostgresLedgerRepository:
         with self._pool.connection() as conn:
             try:
                 with conn.cursor() as cur:
+                    # Lock and fence the attempt before any financial or notification writes.
+                    cur.execute(
+                        """
+                        SELECT operation_id FROM idempotent_operations
+                        WHERE operation_scope = %s AND idempotency_key = %s
+                          AND status = 'IN_PROGRESS' AND lease_token = %s
+                          AND lease_expires_at > clock_timestamp()
+                        FOR UPDATE
+                        """,
+                        (operation_scope, idempotency_key, lease_token),
+                    )
+                    owned = cur.fetchone()
+                    if owned is None or str(owned["operation_id"]) != operation_id:
+                        raise OperationInProgressError(operation_scope, idempotency_key)
                     # Serialize per-order financial transitions across all API processes
                     cur.execute(
                         "SELECT pg_advisory_xact_lock(hashtext(%s))",
@@ -1161,12 +1182,7 @@ class PostgresLedgerRepository:
                     if status == "succeeded" or status == "failed":
                         conn.commit()
                         return None
-                    if (
-                        status == "running"
-                        and isinstance(expires, datetime)
-                        and expires > now
-                        and str(row.get("locked_by") or "") != worker_id
-                    ):
+                    if status == "running" and isinstance(expires, datetime) and expires > now:
                         conn.commit()
                         return None
                     cur.execute(
@@ -1190,7 +1206,26 @@ class PostgresLedgerRepository:
                 _safe_rollback(conn)
                 raise
 
-    def mark_job_succeeded(self, job_id: str, result: dict[str, object]) -> None:
+    def renew_job_lease(
+        self, job_id: str, *, worker_id: str, attempt: int, lease_seconds: int
+    ) -> bool:
+        """Renew only the currently owned, unexpired attempt."""
+        with self._pool.connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE background_jobs
+                SET lease_expires_at = clock_timestamp() + %s * interval '1 second'
+                WHERE job_id = %s AND status = 'running' AND locked_by = %s
+                  AND attempts = %s AND lease_expires_at > clock_timestamp()
+                RETURNING job_id
+                """,
+                (lease_seconds, job_id, worker_id, attempt),
+            )
+            return cur.fetchone() is not None
+
+    def mark_job_succeeded(
+        self, job_id: str, result: dict[str, object], *, worker_id: str, attempt: int
+    ) -> bool:
         """Transition a running job to terminal ``succeeded`` state."""
         now = datetime.now(UTC)
         with self._pool.connection() as conn:
@@ -1207,11 +1242,16 @@ class PostgresLedgerRepository:
                             error_class = NULL,
                             result_json = %s,
                             updated_at = %s
-                        WHERE job_id = %s
+                        WHERE job_id = %s AND status = 'running'
+                          AND locked_by = %s AND attempts = %s
+                          AND lease_expires_at > clock_timestamp()
+                        RETURNING job_id
                         """,
-                        (now, Jsonb(result), now, job_id),
+                        (now, Jsonb(result), now, job_id, worker_id, attempt),
                     )
+                    updated = cur.fetchone() is not None
                 conn.commit()
+                return updated
             except Exception:
                 _safe_rollback(conn)
                 raise
@@ -1223,6 +1263,8 @@ class PostgresLedgerRepository:
         error: str,
         error_class: str,
         backoff_seconds: float,
+        worker_id: str,
+        attempt: int,
     ) -> str:
         """Move a job to ``retrying`` (transient, attempts left) or terminal DLQ ``failed``."""
         now = datetime.now(UTC)
@@ -1249,14 +1291,27 @@ class PostgresLedgerRepository:
                                 ELSE completed_at
                             END,
                             updated_at = %s
-                        WHERE job_id = %s
+                        WHERE job_id = %s AND status = 'running'
+                          AND locked_by = %s AND attempts = %s
+                          AND lease_expires_at > clock_timestamp()
                         RETURNING status
                         """,
-                        (safe_cls, next_at, clean_err, safe_cls, safe_cls, now, now, job_id),
+                        (
+                            safe_cls,
+                            next_at,
+                            clean_err,
+                            safe_cls,
+                            safe_cls,
+                            now,
+                            now,
+                            job_id,
+                            worker_id,
+                            attempt,
+                        ),
                     )
                     row = cur.fetchone()
                 conn.commit()
-                return str(row["status"]) if row else "failed"
+                return str(row["status"]) if row else "lease_lost"
             except Exception:
                 _safe_rollback(conn)
                 raise
