@@ -1190,6 +1190,7 @@ class PostgresLedgerRepository:
                         UPDATE background_jobs
                         SET status = 'running',
                             attempts = attempts + 1,
+                            lease_generation = lease_generation + 1,
                             started_at = %s,
                             locked_by = %s,
                             lease_expires_at = %s,
@@ -1207,7 +1208,7 @@ class PostgresLedgerRepository:
                 raise
 
     def renew_job_lease(
-        self, job_id: str, *, worker_id: str, attempt: int, lease_seconds: int
+        self, job_id: str, *, worker_id: str, generation: int, lease_seconds: int
     ) -> bool:
         """Renew only the currently owned, unexpired attempt."""
         with self._pool.connection() as conn, conn.cursor() as cur:
@@ -1216,15 +1217,15 @@ class PostgresLedgerRepository:
                 UPDATE background_jobs
                 SET lease_expires_at = clock_timestamp() + %s * interval '1 second'
                 WHERE job_id = %s AND status = 'running' AND locked_by = %s
-                  AND attempts = %s AND lease_expires_at > clock_timestamp()
+                  AND lease_generation = %s AND lease_expires_at > clock_timestamp()
                 RETURNING job_id
                 """,
-                (lease_seconds, job_id, worker_id, attempt),
+                (lease_seconds, job_id, worker_id, generation),
             )
             return cur.fetchone() is not None
 
     def mark_job_succeeded(
-        self, job_id: str, result: dict[str, object], *, worker_id: str, attempt: int
+        self, job_id: str, result: dict[str, object], *, worker_id: str, generation: int
     ) -> bool:
         """Transition a running job to terminal ``succeeded`` state."""
         now = datetime.now(UTC)
@@ -1243,11 +1244,11 @@ class PostgresLedgerRepository:
                             result_json = %s,
                             updated_at = %s
                         WHERE job_id = %s AND status = 'running'
-                          AND locked_by = %s AND attempts = %s
+                          AND locked_by = %s AND lease_generation = %s
                           AND lease_expires_at > clock_timestamp()
                         RETURNING job_id
                         """,
-                        (now, Jsonb(result), now, job_id, worker_id, attempt),
+                        (now, Jsonb(result), now, job_id, worker_id, generation),
                     )
                     updated = cur.fetchone() is not None
                 conn.commit()
@@ -1264,7 +1265,7 @@ class PostgresLedgerRepository:
         error_class: str,
         backoff_seconds: float,
         worker_id: str,
-        attempt: int,
+        generation: int,
     ) -> str:
         """Move a job to ``retrying`` (transient, attempts left) or terminal DLQ ``failed``."""
         now = datetime.now(UTC)
@@ -1292,7 +1293,7 @@ class PostgresLedgerRepository:
                             END,
                             updated_at = %s
                         WHERE job_id = %s AND status = 'running'
-                          AND locked_by = %s AND attempts = %s
+                          AND locked_by = %s AND lease_generation = %s
                           AND lease_expires_at > clock_timestamp()
                         RETURNING status
                         """,
@@ -1306,7 +1307,7 @@ class PostgresLedgerRepository:
                             now,
                             job_id,
                             worker_id,
-                            attempt,
+                            generation,
                         ),
                     )
                     row = cur.fetchone()

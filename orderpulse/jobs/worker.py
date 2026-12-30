@@ -66,7 +66,7 @@ class JobWorker:
         self._executor.shutdown(wait=True, cancel_futures=False)
 
     def _run_with_timeout(
-        self, fn: Any, timeout_s: float, *, job_id: str, attempt: int
+        self, fn: Any, timeout_s: float, *, job_id: str, generation: int
     ) -> dict[str, object]:
         """Keep ownership until execution settles; a thread deadline is not cancellation.
 
@@ -91,7 +91,7 @@ class JobWorker:
                     owned = self.repo.renew_job_lease(
                         job_id,
                         worker_id=self.worker_id,
-                        attempt=attempt,
+                        generation=generation,
                         lease_seconds=self.lease_seconds,
                     )
                 except Exception:
@@ -170,6 +170,7 @@ class JobWorker:
         job_type = str(claimed.get("job_type") or msg.job_type)
         timeout_s = to_float(claimed.get("timeout_seconds"), float(self.execution_timeout_seconds))
         attempts = to_int(claimed.get("attempts"), 1)
+        generation = to_int(claimed.get("lease_generation"), 0)
         raw_payload = claimed.get("payload_json")
         payload = dict(raw_payload) if isinstance(raw_payload, dict) else dict(msg.payload)
         t0 = time.perf_counter()
@@ -180,20 +181,20 @@ class JobWorker:
                     lambda: self._execute_notification(event_id, payload),
                     timeout_s=timeout_s,
                     job_id=job_id,
-                    attempt=attempts,
+                    generation=generation,
                 )
             elif job_type == "eval_task":
                 result = self._run_with_timeout(
                     lambda: self._execute_eval_task(payload),
                     timeout_s=timeout_s,
                     job_id=job_id,
-                    attempt=attempts,
+                    generation=generation,
                 )
             else:
                 raise PermanentJobError(f"Unknown job_type '{job_type}'")
 
             if not self.repo.mark_job_succeeded(
-                job_id, result, worker_id=self.worker_id, attempt=attempts
+                job_id, result, worker_id=self.worker_id, generation=generation
             ):
                 return "lease_lost"
             self.broker.ack(msg.stream_id)
@@ -222,7 +223,7 @@ class JobWorker:
                 error_class=err_class,
                 backoff_seconds=backoff_s,
                 worker_id=self.worker_id,
-                attempt=attempts,
+                generation=generation,
             )
             if new_status == "lease_lost":
                 return new_status

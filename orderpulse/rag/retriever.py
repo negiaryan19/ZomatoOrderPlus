@@ -324,7 +324,7 @@ class HybridRetriever:
         bm25_norm = (
             (bm25_raw - b_min) / (b_max - b_min) if b_max > b_min else np.zeros_like(bm25_raw)
         )
-        return (weight * dense_arr + (1.0 - weight) * bm25_norm).astype(np.float32)
+        return np.asarray(weight * dense_arr + (1.0 - weight) * bm25_norm, dtype=np.float32)
 
     def _apply_intent_boosts(
         self,

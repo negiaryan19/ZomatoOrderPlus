@@ -10,7 +10,7 @@ verification work from PR #17, and adds the reliability fixes below.
   token, state and unexpired lease before creating any ledger, escalation, audit
   or outbox records. A stale failure cannot release another attempt's lease.
 - Background job completion, failure and renewal require the current worker ID,
-  attempt number and unexpired lease. Even the same worker ID cannot reclaim an
+  monotonic lease generation and unexpired lease. Even the same worker ID cannot reclaim an
   active job. Stale attempts return `lease_lost` without acknowledging the message
   or marking the replacement's notification failed.
 - Worker execution deadlines are treated as budgets, not cancellation. Running
@@ -28,8 +28,10 @@ verification work from PR #17, and adds the reliability fixes below.
 ## Verification
 
 - Ruff lint passed; strict MyPy passed for 69 source files.
-- All 13 PostgreSQL/Redis reliability tests passed before the final same-worker
-  duplicate-claim check. The full suite is being repeated on the final changes.
+- Full suite on commit `19d88a7`: **96 passed, 0 skipped, 83.63% coverage**, with real
+  PostgreSQL 17 and Redis 7 containers. Includes stale-operation, stale-job and
+  execution-budget regressions. CI subsequently exposed NumPy typing differences;
+  explicit float32 array returns and string dictionary keys address those differences.
 - Merged staging configuration passed all four production Settings validations;
   exactly one API port mapping exists, on `127.0.0.1`.
 - Local full-suite and Docker attempts initially hit host disk exhaustion and a

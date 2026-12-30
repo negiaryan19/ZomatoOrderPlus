@@ -139,7 +139,7 @@ def calibrate_logits(
     """
     scaled = np.asarray(logits, dtype=np.float64) / clamp_temperature(temperature) + float(bias)
     probs = 1.0 / (1.0 + np.exp(-np.clip(scaled, -50.0, 50.0)))
-    return probs.astype(np.float32)
+    return np.asarray(probs, dtype=np.float32)
 
 
 def ece(

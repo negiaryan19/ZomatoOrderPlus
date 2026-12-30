@@ -1082,10 +1082,12 @@ def test_old_job_attempt_cannot_overwrite_or_renew_reclaimed_job() -> None:
             )
         assert repo.claim_job(job_id=job_id, worker_id="same-worker") is not None
         assert not repo.renew_job_lease(
-            job_id, worker_id="same-worker", attempt=1, lease_seconds=30
+            job_id, worker_id="same-worker", generation=1, lease_seconds=30
         )
-        assert not repo.mark_job_succeeded(job_id, {}, worker_id="same-worker", attempt=1)
-        assert repo.mark_job_succeeded(job_id, {"winner": True}, worker_id="same-worker", attempt=2)
+        assert not repo.mark_job_succeeded(job_id, {}, worker_id="same-worker", generation=1)
+        assert repo.mark_job_succeeded(
+            job_id, {"winner": True}, worker_id="same-worker", generation=2
+        )
         assert (
             repo.mark_job_retry_or_failed(
                 job_id=job_id,
@@ -1093,11 +1095,31 @@ def test_old_job_attempt_cannot_overwrite_or_renew_reclaimed_job() -> None:
                 error_class="transient",
                 backoff_seconds=1,
                 worker_id="same-worker",
-                attempt=1,
+                generation=1,
             )
             == "lease_lost"
         )
         assert repo.list_jobs()[0]["status"] == "succeeded"
+        # Manual DLQ retry resets attempts, but must not reuse an old fence.
+        reset_job = repo.enqueue_eval_job(payload={"suite": "status"})
+        assert repo.claim_job(job_id=reset_job, worker_id="same-worker") is not None
+        assert (
+            repo.mark_job_retry_or_failed(
+                job_id=reset_job,
+                error="permanent",
+                error_class="permanent",
+                backoff_seconds=1,
+                worker_id="same-worker",
+                generation=1,
+            )
+            == "failed"
+        )
+        repo.retry_failed_job(reset_job, operator_id="operator")
+        replacement = repo.claim_job(job_id=reset_job, worker_id="same-worker")
+        assert replacement is not None and replacement["attempts"] == 1
+        assert replacement["lease_generation"] == 2
+        assert not repo.mark_job_succeeded(reset_job, {}, worker_id="same-worker", generation=1)
+        assert repo.mark_job_succeeded(reset_job, {}, worker_id="same-worker", generation=2)
     finally:
         repo.close()
 
@@ -1117,7 +1139,7 @@ def test_execution_budget_does_not_retry_a_running_thread() -> None:
         return {"done": True}
 
     try:
-        result = worker._run_with_timeout(slow_action, 0.01, job_id="job", attempt=1)
+        result = worker._run_with_timeout(slow_action, 0.01, job_id="job", generation=1)
         assert result == {"done": True}
         assert actions == ["completed"]
         repo.renew_job_lease.assert_called_once()

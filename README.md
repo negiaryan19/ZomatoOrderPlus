@@ -109,4 +109,3 @@ orderpulse worker
 
 See [the completion review](reports/completion_review.md) for the latest reliability
 fixes, migration requirements, verification evidence and remaining acceptance work.
-

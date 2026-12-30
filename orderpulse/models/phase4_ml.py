@@ -117,7 +117,7 @@ def _seed_all(seed: int = 42) -> None:
 
 def _prob_to_logits(probs: NDArray[np.floating[Any]]) -> NDArray[np.float32]:
     clipped = np.clip(np.asarray(probs, dtype=np.float64), 1e-6, 1.0 - 1e-6)
-    return np.log(clipped / (1.0 - clipped)).astype(np.float32)
+    return np.asarray(np.log(clipped / (1.0 - clipped)), dtype=np.float32)
 
 
 def compute_strict_past_completed_stats(
@@ -179,9 +179,9 @@ def compute_strict_past_completed_stats(
             dj = float(delays[j])
             bj = float(breaches[j])
             for table, key in ((r_stats, rests[j]), (d_stats, riders[j]), (z_stats, zones[j])):
-                slot = table.get(key)
+                slot = table.get(str(key))
                 if slot is None:
-                    table[key] = [1.0, dj, bj]
+                    table[str(key)] = [1.0, dj, bj]
                 else:
                     slot[0] += 1.0
                     slot[1] += dj
@@ -192,7 +192,7 @@ def compute_strict_past_completed_stats(
             ("rider", d_stats, riders[pos]),
             ("zone", z_stats, zones[pos]),
         ):
-            slot = table.get(key)
+            slot = table.get(str(key))
             cnt = slot[0] if slot is not None else 0.0
             s_del = slot[1] if slot is not None else 0.0
             s_br = slot[2] if slot is not None else 0.0
