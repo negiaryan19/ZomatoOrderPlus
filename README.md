@@ -83,8 +83,20 @@ orderpulse outbox
 orderpulse worker
 ```
 
+## Phase 4 Summary — ML Challengers, RAG Upgrade, Real LLM Comparison, Human Review & AWS Staging
+
+> Full report: [Phase 4 Completion Report](reports/phase4_completion.md) · [Model Improvement](reports/model_improvement.md) · [RAG Improvement](reports/rag_improvement.md) · [LLM Comparison](reports/llm_comparison.md) · [Human Review Status](reports/human_review_status.md) · [Browser Verification](reports/browser_verification.md) · [AWS Staging Plan](reports/aws_staging_plan.md). **`v2` remains promoted** in `artifacts/models/promoted.json`; candidates live under `artifacts/models/candidates/`.
+
+- **ML Improvement (rolling-origin CV on `train`+`val`, unchanged PRD SLA):** Discovered unused real Kaggle feature `vehicle_condition` (`6.5×` breach spread). Best candidate (`ensemble_lgbm_cb_opnetv3`: LightGBM + CatBoost + `OrderPulseNetV3`) improves `MAE` **`4.0491 → 3.1170 min` (−23.0%)**, `RMSE` **`5.1651 → 3.8515`**, `PR-AUC` **`0.4956 → 0.6891`** *(CV `0.7084`; near miss `−0.0109`)*, `F1` **`0.4156 → 0.6080`** *(`wbce`: `0.6102`)*, `ECE` **`0.0024 → 0.0018`**, and simulated savings **`22.49% → 39.80%`** *(real-Kaggle-only ablation confirms signal is not synthetic).*
+- **RAG Upgrade (dev-tuned only, untouched held-out `n=240`):** Hinglish normalization, `"cold drink"` disambiguation, multi-intent decomposition, and trusted metadata routing raised raw-chat **`Recall@3` from `0.6361 → 0.9313`** *(target `>= 0.90` **MET**; Hinglish `0.6064 → 0.9230`, multi-intent `0.4667 → 0.8333`, `5/5` mandatory safety preservation PASS)*.
+- **Agent & Real LLM (`SYSTEM_PROMPT_V2` + `--timeout` propagation fix):** Full `deterministic_offline` (`240/120`): `action_acc` **`0.9333 → 0.9875`**, `policy_recall@3` **`0.6146 → 0.9250`**, `auto_res` **`0.9613 → 0.9871`**, `₹0` leakage. Real local `ollama qwen2.5:1.5b` (`24/22`): `policy_recall@3` **`0.6042 → 1.0000`**, `auto_res` **`0.1875 → 0.5625` (`3×`)**, `tone_proxy` **`3.89 → 4.27`**, `22/22` adversarial blocked, `₹0` leakage *(1.5B reasoning ceiling: `action_acc 0.2917`, `3/24` timeouts, `P95 20.31s`; external APIs `NOT_RUN` — recommend `qwen2.5:7b` with approval)*.
+- **Blind Human Review Workspace & Browser Verification:** Fixed lifecycle/validation/alignment bugs in `human_review.py` (`PENDING_HUMAN_REVIEW`, `0/36` completed), added 8th dashboard tab `"Human Review Workspace"` (blind mode, atomic persistence to git-ignored `reports/human_review_responses.csv`), verified all `8/8` tabs via Playwright Chromium (`0` exceptions, `0` console errors, [screenshots/](reports/screenshots/)).
+- **AWS Staging Reference (zero resources provisioned):** `deploy/aws/{ecs-task-definition,iam-least-privilege-policy,cloudwatch-alarms}.json` + [AWS Staging Plan](reports/aws_staging_plan.md) (ECS Fargate vs EC2, RDS PG17, ElastiCache Redis, estimated `~\$31–106/mo`).
+- **Verification Gates:** `ruff format --check` (`85` files), `ruff check` (`0` errors), `mypy --strict orderpulse/` (`69` source files), **`pytest -q --cov=orderpulse` against real PG17 + Redis: `93/93 passed`, `0` skipped, `83.54%` coverage**.
+
 ## Presentation & Demo Materials
 
+- [Phase 4 Audit](reports/phase4_audit.md) · [Phase 4 Completion Report](reports/phase4_completion.md) · [Model Improvement](reports/model_improvement.md) · [RAG Improvement](reports/rag_improvement.md) · [LLM Comparison](reports/llm_comparison.md) · [Human Review Status](reports/human_review_status.md) · [Browser Verification](reports/browser_verification.md) · [AWS Staging Plan](reports/aws_staging_plan.md)
 - [Docker Runtime Verification](reports/docker_runtime_verification.md) · [Final Verification Checklist](reports/final_verification_checklist.md) · [Project Completion Audit](reports/project_completion_audit.md) · [Project Completion Report](reports/project_completion_report.md) · [Deployment Verification](reports/deployment_verification.md) · [Staging & Release Guide](docs/deployment/staging_and_release.md)
 
 - [Phase 3 Audit](reports/phase3_audit.md) · [Phase 3 Production Reliability](reports/phase3_production_reliability.md) · [Recovery Test](reports/phase3_recovery_test.md) · [Load Test](reports/phase3_load_test.md)
@@ -93,3 +105,7 @@ orderpulse worker
 - [Phase 2 Audit](reports/phase2_audit.md) · [Phase 2 Agent Evaluation](reports/phase2_agent_evaluation.md) · [Adversarial Evaluation](reports/adversarial_evaluation.md) · [Human Review Instructions](reports/human_review_instructions.md)
 - [Final Technical Report](reports/final_report.md) · [Week 2 Model Ablations](reports/week2.md) · [Week 3 RAG & Agent](reports/week3.md) · [Live Eval Report](reports/live_eval.md) · [Load Test Report](reports/load_test.md)
 - [Capstone Slide Deck (12 Slides)](reports/presentation.md) · [5-Minute Live Demo Script](reports/demo_script.md)
+# Completion review
+
+See [the completion review](reports/completion_review.md) for the latest reliability
+fixes, migration requirements, verification evidence and remaining acceptance work.

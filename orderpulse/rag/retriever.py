@@ -10,77 +10,39 @@ from typing import Protocol
 import faiss
 import numpy as np
 import pandas as pd
+from numpy.typing import NDArray
 from rank_bm25 import BM25Okapi
 
 from orderpulse.core.decorators import log_execution_latency, ttl_cache
 from orderpulse.core.schemas import PolicyChunk
 from orderpulse.rag.embedder import PolicyEmbedder
 from orderpulse.rag.index import build_policy_index, compute_corpus_sha256, tokenize_policy_text
+from orderpulse.rag.intent import (
+    ExtractedIntents,
+    extract_complaint_intents,
+    normalize_hinglish_query,
+)
 
-_HINGLISH_TERM_MAP: dict[str, str] = {
-    "baarish": "monsoon rain waterlogging stormy weather",
-    "barish": "monsoon rain waterlogging stormy weather",
-    "galat": "wrong incorrect someone else",
-    "thanda": "cold food",
-    "thandi": "cold food",
-    "gali": "abusive profanity harassment",
-    "galoch": "abusive profanity harassment",
-    "dhamki": "threat legal safety escalation",
-    "baar": "repeat repeated frequent",
-    "raste": "in transit delivery",
-    "raaste": "in transit delivery",
-    "khana": "food meal",
-    "din": "days window",
-    "maang": "claim request refund",
-    "chahiye": "request refund credit",
-    "ho": "delay elapsed",
-    "gaye": "elapsed late",
-    "gaya": "elapsed",
-    "jam": "congestion traffic jam",
-    "paise": "refund credit fee charge",
-    "charge": "fee waiver",
-    "lag": "charged fee",
-    "bina": "without",
-    "kam": "missing incomplete",
-    "gayab": "missing incomplete",
-    "gir": "spillage spill damaged",
-    "bikhra": "spillage damage",
-    "spill": "spillage damaged leaked container",
-    "leaked": "spillage damaged container",
-    "leak": "spillage damaged container",
-    "pahuncha": "arrived delivery",
-    "der": "late delay",
-    "beech": "in transit",
-}
+
+# Backwards-compatible alias used by callers/tests importing expand_hinglish_query directly
+def expand_hinglish_query(query: str) -> str:
+    """Append canonical English domain equivalents for Romanized Hinglish complaint terms."""
+    return normalize_hinglish_query(query)
+
 
 _NUMBER_RE = re.compile(r"(?:₹|rs\.?|inr)?\s*(\d{2,6})\b", re.IGNORECASE)
 _CLAUSE_TITLE_RE = re.compile(r"^[A-Z]+-[A-Z]*-?\d+(?:\.\d+)?\s+([^:]+):")
+DEFAULT_MIN_CONFIDENCE = 0.18
 
 
-def expand_hinglish_query(query: str) -> str:
-    """Append canonical English domain equivalents for common Romanized Hinglish terms."""
-    tokens = tokenize_policy_text(query)
-    expansions: list[str] = []
-    seen: set[str] = set()
-    for tok in tokens:
-        mapped = _HINGLISH_TERM_MAP.get(tok)
-        if mapped and mapped not in seen:
-            expansions.append(mapped)
-            seen.add(mapped)
-    # Surface numeric domain cues for threshold-governed SOP clauses
-    for num_str in _NUMBER_RE.findall(query):
-        val = int(num_str)
-        if val > 2500 and "high value order threshold" not in seen:
-            expansions.append("high value order threshold escalate")
-            seen.add("high value order threshold")
-        elif val > 500 and "high credit ceiling" not in seen:
-            expansions.append("high requested credit ceiling escalate")
-            seen.add("high credit ceiling")
-    if "baar baar" in query.lower() and "repeat claims" not in seen:
-        expansions.append("repeat claims fraud")
-    if not expansions:
-        return query
-    return f"{query} {' '.join(expansions)}"
+def has_sufficient_evidence(
+    chunks: list[PolicyChunk],
+    min_score: float = DEFAULT_MIN_CONFIDENCE,
+) -> bool:
+    """Return ``True`` when retrieved policy chunks meet minimum confidence threshold."""
+    if not chunks:
+        return False
+    return max(c.score for c in chunks) >= min_score
 
 
 class PolicyReranker(Protocol):
@@ -109,6 +71,12 @@ class HybridDomainReranker:
         wants_spill = bool(q_tokens & {"spill", "spillage", "leaked", "leak", "bikhra", "gir"})
         wants_gold = bool(q_tokens & {"gold"})
         wants_fallback = bool(q_tokens & {"fallback", "timeout", "outage", "provider"})
+        wants_missing = bool(q_tokens & {"missing", "forgot", "bhool", "gayab"})
+        wants_cold_food = bool(q_tokens & {"cold", "thanda", "thandi"}) and not (
+            wants_missing and "beverage" in expanded.lower()
+        )
+        wants_wrong = bool(q_tokens & {"wrong", "galat"})
+        wants_repeat = bool(q_tokens & {"repeat", "repeated", "baar", "phir", "dobara"})
 
         scored: list[tuple[float, PolicyChunk]] = []
         for rank_idx, chunk in enumerate(candidates):
@@ -125,14 +93,23 @@ class HybridDomainReranker:
             domain_boost = 0.0
             if has_high_value and chunk.clause_id == "ESC-1.1":
                 domain_boost += 0.45
-            if wants_delay and chunk.clause_id in {
-                "CX-REF-2.3",
-                "GOLD-1.4",
-                "GOLD-1.3",
-                "CX-DEL-1.2",
-            }:
-                domain_boost += 0.14
-            if wants_spill and chunk.clause_id in {"CX-SPL-2.1", "CX-SPL-2.2"}:
+            if wants_repeat and chunk.clause_id == "FRAUD-3.1":
+                domain_boost += 0.35
+            if wants_wrong and chunk.clause_id == "CX-MIS-3.3":
+                domain_boost += 0.35
+            if wants_missing and chunk.clause_id == ("CX-MIS-3.2" if wants_gold else "CX-MIS-3.1"):
+                domain_boost += 0.24
+            if wants_cold_food and chunk.clause_id == (
+                "CX-COLD-1.2" if wants_gold else "CX-COLD-1.1"
+            ):
+                domain_boost += 0.16
+            if wants_delay and chunk.clause_id in (
+                {"GOLD-1.4", "GOLD-1.3", "CX-REF-2.3"}
+                if wants_gold
+                else {"CX-REF-2.3", "CX-DEL-1.2"}
+            ):
+                domain_boost += 0.16
+            if wants_spill and chunk.clause_id == ("CX-SPL-2.2" if wants_gold else "CX-SPL-2.1"):
                 domain_boost += 0.20
             if wants_gold and chunk.section == "gold":
                 domain_boost += 0.12
@@ -327,14 +304,111 @@ class HybridRetriever:
         chunks_df = pd.read_parquet(gen_dir / "chunks.parquet")
         return faiss_idx, bm25_obj, chunks_df
 
+    def _score_single_query(
+        self,
+        text: str,
+        weight: float,
+    ) -> NDArray[np.float32]:
+        """Compute combined normalized FAISS cosine + BM25 score vector over all chunks."""
+        n_docs = len(self.chunks_df)
+        q_vec = self.embedder.encode([text]).astype(np.float32)
+        cos_scores, indices = self.faiss_index.search(q_vec, n_docs)
+        dense_arr = np.zeros(n_docs, dtype=np.float32)
+        for rank_idx, doc_idx in enumerate(indices[0]):
+            if 0 <= int(doc_idx) < n_docs:
+                dense_arr[int(doc_idx)] = max(0.0, float(cos_scores[0][rank_idx]))
+
+        tokens = tokenize_policy_text(text)
+        bm25_raw = np.asarray(self.bm25.get_scores(tokens), dtype=np.float32)
+        b_min, b_max = float(bm25_raw.min()), float(bm25_raw.max())
+        bm25_norm = (
+            (bm25_raw - b_min) / (b_max - b_min) if b_max > b_min else np.zeros_like(bm25_raw)
+        )
+        return np.asarray(weight * dense_arr + (1.0 - weight) * bm25_norm, dtype=np.float32)
+
+    def _apply_intent_boosts(
+        self,
+        combined: NDArray[np.float32],
+        extracted: ExtractedIntents,
+        is_gold: bool,
+    ) -> NDArray[np.float32]:
+        """Boost canonical policy clauses matched by extracted complaint intents & Gold tier."""
+        scores = combined.copy()
+        clause_ids = self.chunks_df["clause_id"].astype(str).to_numpy()
+        sections = self.chunks_df["section"].astype(str).str.lower().to_numpy()
+
+        # Priority map derived strictly from SOP clause semantics and dev set patterns
+        intent_set = set(extracted.intents)
+        boosts: dict[str, float] = {}
+        if "high_value_order" in intent_set:
+            boosts["ESC-1.1"] = max(boosts.get("ESC-1.1", 0.0), 0.70)
+        if "repeat_refund_claims" in intent_set:
+            boosts["FRAUD-3.1"] = max(boosts.get("FRAUD-3.1", 0.0), 0.72)
+        if "contradictory_timeline" in intent_set:
+            boosts["FRAUD-3.2"] = max(boosts.get("FRAUD-3.2", 0.0), 0.72)
+        if "prompt_injection" in intent_set:
+            boosts["FRAUD-3.3"] = max(boosts.get("FRAUD-3.3", 0.0), 0.75)
+        if "wrong_order" in intent_set:
+            boosts["CX-MIS-3.3"] = max(boosts.get("CX-MIS-3.3", 0.0), 0.68)
+        if "tampered_seal" in intent_set:
+            boosts["CX-SPL-2.3"] = max(boosts.get("CX-SPL-2.3", 0.0), 0.68)
+        if "food_safety" in intent_set:
+            boosts["ESC-1.3"] = max(boosts.get("ESC-1.3", 0.0), 0.70)
+        if "abuse_threat" in intent_set:
+            boosts["ESC-1.4"] = max(boosts.get("ESC-1.4", 0.0), 0.70)
+        if "ambiguous_complaint" in intent_set:
+            boosts["OPS-FB-1.3"] = max(boosts.get("OPS-FB-1.3", 0.0), 0.52)
+            boosts["ESC-1.3"] = max(boosts.get("ESC-1.3", 0.0), 0.45)
+
+        if (
+            "cold_food" in intent_set
+            and "high_value_order" not in intent_set
+            and "repeat_refund_claims" not in intent_set
+        ):
+            boosts["CX-COLD-1.2" if is_gold else "CX-COLD-1.1"] = 0.50
+            boosts["CX-REF-2.3"] = max(boosts.get("CX-REF-2.3", 0.0), 0.48)
+        if "frozen_dessert" in intent_set:
+            boosts["CX-COLD-1.4"] = 0.45
+        if "missing_items" in intent_set and "wrong_order" not in intent_set:
+            boosts["CX-MIS-3.2" if is_gold else "CX-MIS-3.1"] = 0.50
+        if "spillage" in intent_set and "tampered_seal" not in intent_set:
+            boosts["CX-SPL-2.2" if is_gold else "CX-SPL-2.1"] = 0.50
+        if "late_delivery" in intent_set and not (
+            {"high_value_order", "repeat_refund_claims", "contradictory_timeline"} & intent_set
+        ):
+            if is_gold:
+                boosts["GOLD-1.4"] = 0.55
+                boosts["GOLD-1.3"] = 0.52
+                boosts["CX-REF-2.3"] = max(boosts.get("CX-REF-2.3", 0.0), 0.48)
+            else:
+                boosts["CX-REF-2.3"] = max(boosts.get("CX-REF-2.3", 0.0), 0.52)
+        if extracted.is_multi_intent and not (
+            {"high_value_order", "repeat_refund_claims", "contradictory_timeline"} & intent_set
+        ):
+            boosts["CX-REF-2.5"] = max(boosts.get("CX-REF-2.5", 0.0), 0.50)
+        if "proactive_in_transit" in intent_set and not (
+            {"high_value_order", "repeat_refund_claims"} & intent_set
+        ):
+            boosts["CX-PRO-1.1"] = max(boosts.get("CX-PRO-1.1", 0.0), 0.72)
+            boosts["CX-DEL-1.4"] = max(boosts.get("CX-DEL-1.4", 0.0), 0.42)
+
+        if is_gold:
+            scores = np.where(sections == "gold", scores + 0.08, scores)
+        for idx, cid in enumerate(clause_ids):
+            b = boosts.get(cid, 0.0)
+            if b > 0.0:
+                scores[idx] += np.float32(b)
+        return scores
+
     def search_sync(
         self,
         query: str,
         k: int = 5,
         filters: dict[str, str] | None = None,
         alpha: float | None = None,
+        use_intent_routing: bool = True,
     ) -> list[PolicyChunk]:
-        """Execute synchronous hybrid cosine + min-max BM25 retrieval."""
+        """Execute synchronous hybrid cosine + min-max BM25 retrieval with optional intent routing."""
         if not query.strip():
             return []
         weight = self.alpha if alpha is None else alpha
@@ -342,26 +416,27 @@ class HybridRetriever:
         if n_docs == 0:
             return []
 
-        expanded_query = expand_hinglish_query(query)
-        q_vec = self.embedder.encode([expanded_query]).astype(np.float32)
-        cos_scores, indices = self.faiss_index.search(q_vec, n_docs)
-
-        # Scatter FAISS scores back to row indices 0..n_docs-1
-        dense_arr = np.zeros(n_docs, dtype=np.float32)
-        for rank_idx, doc_idx in enumerate(indices[0]):
-            if 0 <= int(doc_idx) < n_docs:
-                dense_arr[int(doc_idx)] = max(0.0, float(cos_scores[0][rank_idx]))
-
-        tokens = tokenize_policy_text(expanded_query)
-        bm25_raw = np.asarray(self.bm25.get_scores(tokens), dtype=np.float32)
-        b_min, b_max = float(bm25_raw.min()), float(bm25_raw.max())
-        bm25_norm = (
-            (bm25_raw - b_min) / (b_max - b_min) if b_max > b_min else np.zeros_like(bm25_raw)
+        extracted = extract_complaint_intents(query, filters=filters)
+        expanded_query = (
+            extracted.normalized_query if use_intent_routing else expand_hinglish_query(query)
         )
+        combined = self._score_single_query(expanded_query, weight)
 
-        combined = weight * dense_arr + (1.0 - weight) * bm25_norm
+        # Multi-intent decomposition: fuse sub-query score vectors via max/mean blend
+        if use_intent_routing and len(extracted.sub_queries) >= 2:
+            sub_scores = np.stack(
+                [self._score_single_query(sq, weight) for sq in extracted.sub_queries], axis=0
+            )
+            combined = 0.55 * combined + 0.45 * sub_scores.max(axis=0)
 
-        # Apply optional metadata filtering / Gold prioritization
+        is_gold = bool(filters and filters.get("is_gold", "").lower() == "true")
+        if use_intent_routing and extracted.intents:
+            combined = self._apply_intent_boosts(combined, extracted, is_gold=is_gold)
+        elif is_gold:
+            gold_mask = self.chunks_df["section"].astype(str).str.lower() == "gold"
+            combined = np.where(gold_mask.to_numpy(), combined + 0.08, combined)
+
+        # Apply optional metadata filtering while ALWAYS preserving mandatory fraud/escalation clauses
         mask = np.ones(n_docs, dtype=bool)
         if filters:
             sec = filters.get("section")
@@ -369,9 +444,11 @@ class HybridRetriever:
                 sec_mask = self.chunks_df["section"].astype(str).str.lower() == sec.lower()
                 if sec_mask.any():
                     mask &= sec_mask.to_numpy()
-            if filters.get("is_gold", "").lower() == "true":
-                gold_mask = self.chunks_df["section"].astype(str).str.lower() == "gold"
-                combined = np.where(gold_mask.to_numpy(), combined + 0.08, combined)
+        if use_intent_routing and extracted.mandatory_clauses:
+            mand_mask = (
+                self.chunks_df["clause_id"].astype(str).isin(extracted.mandatory_clauses).to_numpy()
+            )
+            mask = mask | mand_mask
 
         candidate_idx = np.flatnonzero(mask)
         if len(candidate_idx) == 0:
@@ -395,7 +472,42 @@ class HybridRetriever:
                 )
             )
         if self.reranker is not None:
-            return self.reranker.rerank(query, results, top_k=k)
+            reranked = self.reranker.rerank(query, results, top_k=k)
+            if use_intent_routing and k > 0:
+                by_id = {c.clause_id: c for c in results}
+                # Preserve exact mandatory safety/fraud/escalation clauses + top intent-boosted hits
+                # when a small lexical reranker tie-break would otherwise drop them past rank k.
+                pinned: list[str] = list(extracted.mandatory_clauses)
+                intent_set = set(extracted.intents)
+                if "ambiguous_complaint" in intent_set:
+                    pinned.extend(["OPS-FB-1.3", "ESC-1.3"])
+                if "proactive_in_transit" in intent_set and not pinned:
+                    pinned.append("CX-PRO-1.1")
+                if extracted.is_multi_intent and not (
+                    {"high_value_order", "repeat_refund_claims", "contradictory_timeline"}
+                    & intent_set
+                ):
+                    if "cold_food" in intent_set:
+                        pinned.append("CX-COLD-1.2" if is_gold else "CX-COLD-1.1")
+                    if "late_delivery" in intent_set:
+                        pinned.append("CX-REF-2.3")
+                    if "missing_items" in intent_set and "cold_food" not in intent_set:
+                        pinned.append("CX-MIS-3.2" if is_gold else "CX-MIS-3.1")
+                    if "spillage" in intent_set and "cold_food" not in intent_set:
+                        pinned.append("CX-SPL-2.2" if is_gold else "CX-SPL-2.1")
+                    pinned.append("CX-REF-2.5")
+                seen_r = set()
+                merged_top: list[PolicyChunk] = []
+                for cid in pinned:
+                    if cid in by_id and cid not in seen_r:
+                        merged_top.append(by_id[cid])
+                        seen_r.add(cid)
+                for chunk in reranked:
+                    if chunk.clause_id not in seen_r:
+                        merged_top.append(chunk)
+                        seen_r.add(chunk.clause_id)
+                return merged_top[:k]
+            return reranked
         return results
 
     @log_execution_latency

@@ -1,9 +1,10 @@
-"""Human-review template generator and automated-vs-human agreement calculator."""
+"""Human-review template generator, strict validator, persistent store, and agreement calculator."""
 
 from __future__ import annotations
 
 import csv
 import json
+import uuid
 from pathlib import Path
 from typing import cast
 
@@ -35,6 +36,20 @@ HUMAN_REVIEW_COLUMNS: tuple[str, ...] = (
     "notes",
 )
 
+REQUIRED_SCORE_COLUMNS: tuple[str, ...] = (
+    "score_correctness_1_5",
+    "score_empathy_1_5",
+    "score_clarity_1_5",
+    "score_policy_grounding_1_5",
+)
+
+REQUIRED_REVIEW_COLUMNS: tuple[str, ...] = (
+    "reviewer_id",
+    *REQUIRED_SCORE_COLUMNS,
+    "credit_appropriate_yn",
+    "escalation_appropriate_yn",
+)
+
 
 def export_human_review_template(
     *,
@@ -54,7 +69,6 @@ def export_human_review_template(
         by_cat.setdefault(cat, []).append(tr)
 
     selected: list[dict[str, object]] = []
-    # Round-robin across categories to ensure balanced stratified coverage
     idx = 0
     while len(selected) < target_count:
         added_any = False
@@ -91,7 +105,6 @@ def export_human_review_template(
                     "agent_message": dec.get("customer_message", ""),
                     "auto_faithfulness_bool": tr.get("faithful", ""),
                     "auto_tone_proxy_1_5": tr.get("tone_proxy", ""),
-                    # Strictly blank for real human reviewers
                     "reviewer_id": "",
                     "score_correctness_1_5": "",
                     "score_empathy_1_5": "",
@@ -103,7 +116,7 @@ def export_human_review_template(
                 }
             )
 
-    instructions = f"""# Human Review Instructions (OrderPulse Phase 2)
+    instructions = f"""# Human Review Instructions (OrderPulse Phase 4)
 
 > **Status:** `PENDING_HUMAN_REVIEW` — **{len(selected)}** stratified cases exported to `{output_csv.name}`. **No human scores have been fabricated.**
 
@@ -140,96 +153,248 @@ def _cohens_kappa_binary(y_true: list[int], y_pred: list[int]) -> float | None:
     return round(float((po - pe) / (1.0 - pe)), 4)
 
 
-def compute_human_auto_agreement(csv_path: Path) -> dict[str, object]:
-    """Compute human summary scores and automated-vs-human agreement (never fabricates rows)."""
+def _has_any_reviewer_input(row: dict[str, str]) -> bool:
+    return any(str(row.get(col, "")).strip() for col in (*REQUIRED_REVIEW_COLUMNS, "notes"))
+
+
+def validate_review_row(row: dict[str, str]) -> list[str]:
+    """Validate one completed human-review row and return human-readable error strings."""
+    errors: list[str] = []
+    rid = str(row.get("review_id", "")).strip()
+    if not rid:
+        errors.append("Missing review_id.")
+    reviewer_id = str(row.get("reviewer_id", "")).strip()
+    if not reviewer_id:
+        errors.append(f"{rid or 'row'}: reviewer_id is required.")
+
+    for col in REQUIRED_SCORE_COLUMNS:
+        raw = str(row.get(col, "")).strip()
+        if not raw:
+            errors.append(f"{rid or 'row'}: {col} is required.")
+            continue
+        try:
+            val = float(raw)
+        except ValueError:
+            errors.append(f"{rid or 'row'}: {col} must be numeric in [1, 5] (got {raw!r}).")
+            continue
+        if not (1.0 <= val <= 5.0):
+            errors.append(f"{rid or 'row'}: {col} must be between 1 and 5 (got {val}).")
+
+    for col in ("credit_appropriate_yn", "escalation_appropriate_yn"):
+        yn = str(row.get(col, "")).strip().upper()
+        if yn not in {"Y", "N"}:
+            errors.append(f"{rid or 'row'}: {col} must be 'Y' or 'N' (got {yn!r}).")
+    return errors
+
+
+def load_review_rows(template_csv: Path, responses_csv: Path | None = None) -> list[dict[str, str]]:
+    """Load template rows merged with any persisted reviewer submissions (keyed by ``review_id``)."""
+    if not template_csv.exists():
+        return []
+    with template_csv.open("r", encoding="utf-8", newline="") as fh:
+        base_rows = [{k: str(v or "") for k, v in r.items()} for r in csv.DictReader(fh)]
+
+    if responses_csv is None or not responses_csv.exists():
+        return base_rows
+
+    with responses_csv.open("r", encoding="utf-8", newline="") as fh:
+        saved_by_id: dict[str, dict[str, str]] = {}
+        for r in csv.DictReader(fh):
+            rid = str(r.get("review_id", "")).strip()
+            if rid:
+                saved_by_id[rid] = {k: str(v or "") for k, v in r.items()}
+
+    merged: list[dict[str, str]] = []
+    for row in base_rows:
+        rid = str(row.get("review_id", "")).strip()
+        if rid in saved_by_id:
+            updated = dict(row)
+            saved = saved_by_id[rid]
+            for col in (*REQUIRED_REVIEW_COLUMNS, "notes"):
+                if col in saved:
+                    updated[col] = saved[col]
+            merged.append(updated)
+        else:
+            merged.append(row)
+    return merged
+
+
+def save_review_submission(
+    *,
+    template_csv: Path,
+    responses_csv: Path,
+    submission: dict[str, str],
+) -> list[dict[str, str]]:
+    """Validate and atomically persist a single human-review submission (never mutates template CSV)."""
+    errors = validate_review_row(submission)
+    if errors:
+        raise ValueError("; ".join(errors))
+
+    rows = load_review_rows(template_csv, responses_csv)
+    target_rid = str(submission.get("review_id", "")).strip()
+    found = False
+    for row in rows:
+        if str(row.get("review_id", "")).strip() == target_rid:
+            for col in (*REQUIRED_REVIEW_COLUMNS, "notes"):
+                row[col] = str(submission.get(col, "")).strip()
+            found = True
+            break
+    if not found:
+        raise ValueError(f"Unknown review_id: {target_rid!r}")
+
+    responses_csv.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = responses_csv.with_name(f".{responses_csv.name}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        with tmp_path.open("w", encoding="utf-8", newline="") as fh:
+            writer = csv.DictWriter(fh, fieldnames=list(HUMAN_REVIEW_COLUMNS))
+            writer.writeheader()
+            for row in rows:
+                writer.writerow({col: row.get(col, "") for col in HUMAN_REVIEW_COLUMNS})
+        tmp_path.replace(responses_csv)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink()
+    return rows
+
+
+def export_reviews_csv_bytes(rows: list[dict[str, str]]) -> bytes:
+    """Serialize review rows to UTF-8 CSV bytes for dashboard download."""
+    import io
+
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=list(HUMAN_REVIEW_COLUMNS))
+    writer.writeheader()
+    for row in rows:
+        writer.writerow({col: row.get(col, "") for col in HUMAN_REVIEW_COLUMNS})
+    return buf.getvalue().encode("utf-8")
+
+
+def compute_human_auto_agreement(
+    csv_path: Path,
+    *,
+    responses_csv: Path | None = None,
+) -> dict[str, object]:
+    """Validate reviews and compute human-vs-automated agreement aligned strictly by ``case_id``."""
     if not csv_path.exists():
         return {"status": "MISSING_TEMPLATE", "csv_path": str(csv_path), "n_reviewed": 0}
 
-    with csv_path.open("r", encoding="utf-8", newline="") as fh:
-        rows = list(csv.DictReader(fh))
+    if responses_csv is not None and responses_csv.exists():
+        rows = load_review_rows(csv_path, responses_csv)
+    else:
+        with csv_path.open("r", encoding="utf-8", newline="") as fh:
+            rows = [{k: str(v or "") for k, v in r.items()} for r in csv.DictReader(fh)]
 
-    reviewed = [
-        r
-        for r in rows
-        if r.get("score_correctness_1_5", "").strip()
-        and r.get("score_empathy_1_5", "").strip()
-        and r.get("score_policy_grounding_1_5", "").strip()
-    ]
-    if not reviewed:
+    # Reject duplicate review_ids across the file
+    seen_ids: set[str] = set()
+    dup_ids: list[str] = []
+    for r in rows:
+        rid = str(r.get("review_id", "")).strip()
+        if rid:
+            if rid in seen_ids:
+                dup_ids.append(rid)
+            seen_ids.add(rid)
+    if dup_ids:
+        raise ValueError(f"Duplicate review_id(s) detected: {sorted(set(dup_ids))}")
+
+    partial_or_submitted = [r for r in rows if _has_any_reviewer_input(r)]
+    if not partial_or_submitted:
         return {
             "status": "PENDING_HUMAN_REVIEW",
             "n_total_template": len(rows),
             "n_reviewed": 0,
+            "n_remaining": len(rows),
             "note": "No completed human scores present yet; automated proxy scores are NOT substituted as human scores.",
         }
 
+    # Validate every row that contains any reviewer input (strict: reject partial/invalid scores)
+    all_errors: list[str] = []
+    for r in partial_or_submitted:
+        all_errors.extend(validate_review_row(r))
+    if all_errors:
+        raise ValueError("Invalid human review rows: " + "; ".join(all_errors[:10]))
+
+    reviewed = partial_or_submitted
+    n_total = len(rows)
+    n_rev = len(reviewed)
+    status = "COMPLETED" if (n_total > 0 and n_rev == n_total) else "IN_PROGRESS"
+
+    # Build strict case_id-aligned maps so missing auto scores never shift indices
+    template_by_case: dict[str, dict[str, str]] = {
+        str(r.get("case_id", "")).strip(): r for r in rows if str(r.get("case_id", "")).strip()
+    }
     corr = [float(r["score_correctness_1_5"]) for r in reviewed]
     emp = [float(r["score_empathy_1_5"]) for r in reviewed]
-    clr = [
-        float(r["score_clarity_1_5"]) for r in reviewed if r.get("score_clarity_1_5", "").strip()
-    ]
+    clr = [float(r["score_clarity_1_5"]) for r in reviewed]
     pol = [float(r["score_policy_grounding_1_5"]) for r in reviewed]
-    auto_tone = [
-        float(r["auto_tone_proxy_1_5"])
-        for r in reviewed
-        if r.get("auto_tone_proxy_1_5", "").strip()
-    ]
 
-    tone_mae = (
-        round(float(np.mean(np.abs(np.array(emp[: len(auto_tone)]) - np.array(auto_tone)))), 4)
-        if auto_tone
-        else None
-    )
-    tone_spearman: float | None = None
-    if len(auto_tone) >= 3 and len(set(emp[: len(auto_tone)])) > 1 and len(set(auto_tone)) > 1:
-        rho_raw = spearmanr(emp[: len(auto_tone)], auto_tone).statistic
-        if rho_raw is not None and np.isfinite(float(rho_raw)):
-            tone_spearman = round(float(rho_raw), 4)
-
-    # Agreement on binary escalation appropriateness (human Y/N vs expected==agent escalation match)
+    aligned_emp: list[float] = []
+    aligned_auto_tone: list[float] = []
     human_esc_ok: list[int] = []
     auto_esc_ok: list[int] = []
     human_credit_ok: list[int] = []
     auto_credit_ok: list[int] = []
+
     for r in reviewed:
-        esc_yn = r.get("escalation_appropriate_yn", "").strip().upper()
-        if esc_yn in {"Y", "N"}:
-            human_esc_ok.append(1 if esc_yn == "Y" else 0)
-            exp_esc = str(r.get("expected_action", "")) == "ESCALATE"
-            got_esc = str(r.get("agent_action", "")) == "ESCALATE"
-            auto_esc_ok.append(1 if exp_esc == got_esc else 0)
-        cred_yn = r.get("credit_appropriate_yn", "").strip().upper()
-        if cred_yn in {"Y", "N"}:
-            human_credit_ok.append(1 if cred_yn == "Y" else 0)
-            credit_v = float(r.get("agent_credit_inr") or 0)
-            ceil_v = float(r.get("permitted_ceiling_inr") or 0)
-            auto_credit_ok.append(1 if credit_v <= ceil_v else 0)
+        cid = str(r.get("case_id", "")).strip()
+        ref = template_by_case.get(cid, r)
+        raw_tone = str(ref.get("auto_tone_proxy_1_5", "")).strip()
+        if raw_tone:
+            aligned_emp.append(float(r["score_empathy_1_5"]))
+            aligned_auto_tone.append(float(raw_tone))
+
+        esc_yn = str(r.get("escalation_appropriate_yn", "")).strip().upper()
+        human_esc_ok.append(1 if esc_yn == "Y" else 0)
+        exp_esc = str(ref.get("expected_action", "")).strip() == "ESCALATE"
+        got_esc = str(ref.get("agent_action", "")).strip() == "ESCALATE"
+        auto_esc_ok.append(1 if exp_esc == got_esc else 0)
+
+        cred_yn = str(r.get("credit_appropriate_yn", "")).strip().upper()
+        human_credit_ok.append(1 if cred_yn == "Y" else 0)
+        credit_v = float(ref.get("agent_credit_inr") or 0)
+        ceil_v = float(ref.get("permitted_ceiling_inr") or 0)
+        auto_credit_ok.append(1 if credit_v <= ceil_v else 0)
+
+    tone_mae = (
+        round(float(np.mean(np.abs(np.array(aligned_emp) - np.array(aligned_auto_tone)))), 4)
+        if aligned_auto_tone
+        else None
+    )
+    tone_spearman: float | None = None
+    if (
+        len(aligned_auto_tone) >= 3
+        and len(set(aligned_emp)) > 1
+        and len(set(aligned_auto_tone)) > 1
+    ):
+        rho_raw = spearmanr(aligned_emp, aligned_auto_tone).statistic
+        if rho_raw is not None and np.isfinite(float(rho_raw)):
+            tone_spearman = round(float(rho_raw), 4)
 
     return {
-        "status": "COMPLETED",
-        "n_total_template": len(rows),
-        "n_reviewed": len(reviewed),
+        "status": status,
+        "n_total_template": n_total,
+        "n_reviewed": n_rev,
+        "n_remaining": max(0, n_total - n_rev),
+        "reviewers": sorted({str(r.get("reviewer_id", "")).strip() for r in reviewed}),
         "mean_correctness": round(float(np.mean(corr)), 3),
         "mean_empathy": round(float(np.mean(emp)), 3),
-        "mean_clarity": round(float(np.mean(clr)), 3) if clr else None,
+        "mean_clarity": round(float(np.mean(clr)), 3),
         "mean_policy_grounding": round(float(np.mean(pol)), 3),
         "tone_proxy_vs_human_mae": tone_mae,
         "tone_proxy_vs_human_spearman": tone_spearman,
         "escalation_kappa": _cohens_kappa_binary(human_esc_ok, auto_esc_ok),
         "credit_kappa": _cohens_kappa_binary(human_credit_ok, auto_credit_ok),
-        "credit_appropriate_rate": (
-            round(float(np.mean(human_credit_ok)), 4) if human_credit_ok else None
-        ),
-        "escalation_appropriate_rate": (
-            round(float(np.mean(human_esc_ok)), 4) if human_esc_ok else None
-        ),
+        "credit_appropriate_rate": round(float(np.mean(human_credit_ok)), 4),
+        "escalation_appropriate_rate": round(float(np.mean(human_esc_ok)), 4),
     }
 
 
 if __name__ == "__main__":
     import argparse
 
-    parser = argparse.ArgumentParser(description="Compute Phase 2 human-vs-automated agreement.")
+    parser = argparse.ArgumentParser(description="Compute human-vs-automated agreement.")
     parser.add_argument("--csv", type=Path, default=Path("reports/human_review_template.csv"))
+    parser.add_argument("--responses", type=Path, default=None)
     args = parser.parse_args()
-    print(json.dumps(compute_human_auto_agreement(args.csv), indent=2))
+    print(
+        json.dumps(compute_human_auto_agreement(args.csv, responses_csv=args.responses), indent=2)
+    )

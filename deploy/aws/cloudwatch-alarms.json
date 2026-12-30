@@ -1,0 +1,64 @@
+{
+  "alarms": [
+    {
+      "AlarmName": "orderpulse-staging-api-5xx-high",
+      "Namespace": "AWS/ApplicationELB",
+      "MetricName": "HTTPCode_Target_5XX_Count",
+      "Statistic": "Sum",
+      "Period": 60,
+      "EvaluationPeriods": 3,
+      "Threshold": 5,
+      "ComparisonOperator": "GreaterThanOrEqualToThreshold"
+    },
+    {
+      "AlarmName": "orderpulse-staging-api-p95-latency-high",
+      "Namespace": "AWS/ApplicationELB",
+      "MetricName": "TargetResponseTime",
+      "ExtendedStatistic": "p95",
+      "Period": 60,
+      "EvaluationPeriods": 5,
+      "Threshold": 3.5,
+      "ComparisonOperator": "GreaterThanThreshold"
+    },
+    {
+      "AlarmName": "orderpulse-staging-rds-cpu-high",
+      "Namespace": "AWS/RDS",
+      "MetricName": "CPUUtilization",
+      "Statistic": "Average",
+      "Period": 300,
+      "EvaluationPeriods": 3,
+      "Threshold": 80,
+      "ComparisonOperator": "GreaterThanOrEqualToThreshold"
+    },
+    {
+      "AlarmName": "orderpulse-staging-rds-free-storage-low",
+      "Namespace": "AWS/RDS",
+      "MetricName": "FreeStorageSpace",
+      "Statistic": "Minimum",
+      "Period": 300,
+      "EvaluationPeriods": 2,
+      "Threshold": 5368709120,
+      "ComparisonOperator": "LessThanThreshold"
+    },
+    {
+      "AlarmName": "orderpulse-staging-redis-memory-high",
+      "Namespace": "AWS/ElastiCache",
+      "MetricName": "DatabaseMemoryUsagePercentage",
+      "Statistic": "Average",
+      "Period": 300,
+      "EvaluationPeriods": 2,
+      "Threshold": 80,
+      "ComparisonOperator": "GreaterThanOrEqualToThreshold"
+    },
+    {
+      "AlarmName": "orderpulse-staging-outbox-backlog-high",
+      "Namespace": "OrderPulse/Staging",
+      "MetricName": "OutboxPendingCount",
+      "Statistic": "Maximum",
+      "Period": 60,
+      "EvaluationPeriods": 5,
+      "Threshold": 25,
+      "ComparisonOperator": "GreaterThanThreshold"
+    }
+  ]
+}

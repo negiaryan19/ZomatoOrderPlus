@@ -10,11 +10,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 
-from orderpulse.agent.prompts import SYSTEM_PROMPT_V1
+from orderpulse.agent.prompts import SYSTEM_PROMPT_V2
 
 
 def compute_prompt_version(
-    prompt_text: str = SYSTEM_PROMPT_V1, label: str = "SYSTEM_PROMPT_V1"
+    prompt_text: str = SYSTEM_PROMPT_V2, label: str = "SYSTEM_PROMPT_V2"
 ) -> str:
     """Return human-readable label paired with truncated SHA-256 of the prompt text."""
     digest = hashlib.sha256(prompt_text.encode("utf-8")).hexdigest()[:12]

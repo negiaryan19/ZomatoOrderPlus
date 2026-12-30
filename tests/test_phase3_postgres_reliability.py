@@ -122,8 +122,8 @@ def test_migrations_fresh_upgrade_checksum_and_constraints(tmp_path: Path) -> No
         )
 
     # 2. Upgrade cleanly from v1 -> v2 -> v3
-    assert apply_postgres_migrations(PG_URL) == ["002", "003"]
-    assert get_schema_version(PG_URL) == "003"
+    assert apply_postgres_migrations(PG_URL) == ["002", "003", "004"]
+    assert get_schema_version(PG_URL) == "004"
     # Re-run is a no-op
     assert apply_postgres_migrations(PG_URL) == []
 
@@ -272,6 +272,7 @@ def test_concurrency_idempotency_leases_rollback_and_operator_race() -> None:
         def _try_claim(_i: int) -> str:
             try:
                 res = repo.claim_or_replay_operation(
+                    lease_token="test-attempt",
                     operation_scope=f"agent_resolve:{cust_id}",
                     idempotency_key="same-k",
                     operation_id=f"{order_id}:same-k",
@@ -293,6 +294,7 @@ def test_concurrency_idempotency_leases_rollback_and_operator_race() -> None:
         # 2. Same key + different payload -> IdempotencyConflictError
         with pytest.raises(IdempotencyConflictError):
             repo.claim_or_replay_operation(
+                lease_token="test-attempt",
                 operation_scope=f"agent_resolve:{cust_id}",
                 idempotency_key="same-k",
                 operation_id=f"{order_id}:same-k",
@@ -305,6 +307,7 @@ def test_concurrency_idempotency_leases_rollback_and_operator_race() -> None:
         # 3. Different customer scope isolates the exact same key string
         other_cust = "CUS-00000501"
         other_claim = repo.claim_or_replay_operation(
+            lease_token="test-attempt",
             operation_scope=f"agent_resolve:{other_cust}",
             idempotency_key="same-k",
             operation_id="ZMT-BLR-20260615-000501:same-k",
@@ -321,6 +324,7 @@ def test_concurrency_idempotency_leases_rollback_and_operator_race() -> None:
 
         with pytest.raises(RuntimeError, match="simulated_crash_before_commit"):
             repo.commit_resolution_bundle(
+                lease_token="test-attempt",
                 operation_scope=f"agent_resolve:{cust_id}",
                 idempotency_key="same-k",
                 operation_id=f"{order_id}:same-k",
@@ -343,6 +347,7 @@ def test_concurrency_idempotency_leases_rollback_and_operator_race() -> None:
                 (datetime.now(UTC) - timedelta(seconds=5), f"agent_resolve:{cust_id}"),
             )
         reclaimed = repo.claim_or_replay_operation(
+            lease_token="test-attempt",
             operation_scope=f"agent_resolve:{cust_id}",
             idempotency_key="same-k",
             operation_id=f"{order_id}:same-k",
@@ -355,6 +360,7 @@ def test_concurrency_idempotency_leases_rollback_and_operator_race() -> None:
 
         # Commit succeeds atomically (ledger + idempotency + audit + outbox)
         repo.commit_resolution_bundle(
+            lease_token="test-attempt",
             operation_scope=f"agent_resolve:{cust_id}",
             idempotency_key="same-k",
             operation_id=f"{order_id}:same-k",
@@ -369,6 +375,7 @@ def test_concurrency_idempotency_leases_rollback_and_operator_race() -> None:
 
         # 6. Lost response after commit: replay returns committed result with zero extra credit
         replay = repo.claim_or_replay_operation(
+            lease_token="test-attempt",
             operation_scope=f"agent_resolve:{cust_id}",
             idempotency_key="same-k",
             operation_id=f"{order_id}:same-k",
@@ -390,6 +397,7 @@ def test_concurrency_idempotency_leases_rollback_and_operator_race() -> None:
                 order_id=race_order, customer_id=cust_id, channel="chat", message=f"late {idx}"
             )
             repo.claim_or_replay_operation(
+                lease_token="test-attempt",
                 operation_scope=f"agent_resolve:{cust_id}",
                 idempotency_key=key,
                 operation_id=f"{race_order}:{key}",
@@ -399,6 +407,7 @@ def test_concurrency_idempotency_leases_rollback_and_operator_race() -> None:
                 trace_id=f"tr_comp_{idx}",
             )
             _d, res = repo.commit_resolution_bundle(
+                lease_token="test-attempt",
                 operation_scope=f"agent_resolve:{cust_id}",
                 idempotency_key=key,
                 operation_id=f"{race_order}:{key}",
@@ -511,6 +520,7 @@ def test_outbox_broker_outage_duplicate_delivery_lease_dlq_and_backup_restore(
             order_id=order_id, customer_id=cust_id, channel="chat", message="delayed 35 min"
         )
         repo.claim_or_replay_operation(
+            lease_token="test-attempt",
             operation_scope=f"agent_resolve:{cust_id}",
             idempotency_key="outbox-k1",
             operation_id=f"{order_id}:outbox-k1",
@@ -520,6 +530,7 @@ def test_outbox_broker_outage_duplicate_delivery_lease_dlq_and_backup_restore(
             trace_id="tr_outbox",
         )
         repo.commit_resolution_bundle(
+            lease_token="test-attempt",
             operation_scope=f"agent_resolve:{cust_id}",
             idempotency_key="outbox-k1",
             operation_id=f"{order_id}:outbox-k1",
@@ -596,6 +607,7 @@ def test_outbox_broker_outage_duplicate_delivery_lease_dlq_and_backup_restore(
             order_id=order2, customer_id=cust_id, channel="chat", message="cold food 45 min"
         )
         repo.claim_or_replay_operation(
+            lease_token="test-attempt",
             operation_scope=f"agent_resolve:{cust_id}",
             idempotency_key="dlq-k2",
             operation_id=f"{order2}:dlq-k2",
@@ -605,6 +617,7 @@ def test_outbox_broker_outage_duplicate_delivery_lease_dlq_and_backup_restore(
             trace_id="tr_dlq",
         )
         repo.commit_resolution_bundle(
+            lease_token="test-attempt",
             operation_scope=f"agent_resolve:{cust_id}",
             idempotency_key="dlq-k2",
             operation_id=f"{order2}:dlq-k2",
@@ -825,6 +838,7 @@ def test_transient_notification_retry_exhaustion_and_recovery(tmp_path: Path) ->
             order_id=oid, customer_id=cid, channel="chat", message="delayed order 35 min"
         )
         repo.claim_or_replay_operation(
+            lease_token="test-attempt",
             operation_scope=f"agent_resolve:{cid}",
             idempotency_key="flaky-k1",
             operation_id=f"{oid}:flaky-k1",
@@ -834,6 +848,7 @@ def test_transient_notification_retry_exhaustion_and_recovery(tmp_path: Path) ->
             trace_id="tr_flaky",
         )
         repo.commit_resolution_bundle(
+            lease_token="test-attempt",
             operation_scope=f"agent_resolve:{cid}",
             idempotency_key="flaky-k1",
             operation_id=f"{oid}:flaky-k1",
@@ -901,7 +916,8 @@ def test_sqlite_feedback_parity_and_dashboard_7_tabs_smoke(tmp_path: Path) -> No
     tab_labels = [t.label for t in at.tabs]
     assert "Phase 2: LLM & Eval Suite" in tab_labels
     assert "Phase 3: Production Ops" in tab_labels
-    assert len(tab_labels) == 7
+    assert "Human Review Workspace" in tab_labels
+    assert len(tab_labels) == 8
 
 
 @pytestmark_pg
@@ -990,3 +1006,143 @@ def test_worker_startup_survives_transient_broker_outage() -> None:
     broker.consume = _consume_then_stop  # type: ignore[method-assign]
     worker.run_forever()
     assert broker.ensure_calls == 2
+
+
+@pytestmark_pg
+def test_expired_operation_cannot_commit_or_release_replacement() -> None:
+    _reset_public_schema(PG_URL)
+    apply_postgres_migrations(PG_URL)
+    repo = PostgresLedgerRepository(PG_URL)
+    common = dict(
+        operation_scope="scope", idempotency_key="key", operation_id="order:key", order_id="order"
+    )
+    try:
+
+        def claim(token: str) -> None:
+            repo.claim_or_replay_operation(
+                **common,
+                actor_id="customer",
+                request_fingerprint="fp",
+                trace_id="same-trace",
+                lease_token=token,
+            )
+
+        def commit(token: str) -> None:
+            repo.commit_resolution_bundle(
+                **common,
+                customer_id="customer",
+                channel="chat",
+                decision=_sample_decision("ESCALATE", 0),
+                guardrail_flags=[],
+                trace_id="same-trace",
+                lease_token=token,
+            )
+
+        claim("old")
+        with psycopg.connect(PG_URL, autocommit=True) as conn:
+            conn.execute(
+                "UPDATE idempotent_operations SET lease_expires_at = NOW() - INTERVAL '1 second'"
+            )
+        with pytest.raises(OperationInProgressError):
+            commit("old")
+        claim("new")
+        repo.release_failed_operation(
+            operation_scope="scope", idempotency_key="key", error_detail="stale", lease_token="old"
+        )
+        with pytest.raises(OperationInProgressError):
+            commit("old")
+        commit("new")
+        with pytest.raises(OperationInProgressError):
+            commit("old")
+        with pytest.raises(OperationInProgressError):
+            commit("new")
+        with psycopg.connect(PG_URL) as conn:
+            assert conn.execute("SELECT count(*) FROM escalations").fetchone()[0] == 1
+            assert conn.execute("SELECT count(*) FROM outbox_events").fetchone()[0] == 1
+            assert (
+                conn.execute("SELECT status FROM idempotent_operations").fetchone()[0]
+                == "COMPLETED"
+            )
+    finally:
+        repo.close()
+
+
+@pytestmark_pg
+def test_old_job_attempt_cannot_overwrite_or_renew_reclaimed_job() -> None:
+    _reset_public_schema(PG_URL)
+    apply_postgres_migrations(PG_URL)
+    repo = PostgresLedgerRepository(PG_URL)
+    try:
+        job_id = repo.enqueue_eval_job(payload={"suite": "status"})
+        assert repo.claim_job(job_id=job_id, worker_id="same-worker") is not None
+        assert repo.claim_job(job_id=job_id, worker_id="same-worker") is None
+        with psycopg.connect(PG_URL, autocommit=True) as conn:
+            conn.execute(
+                "UPDATE background_jobs SET lease_expires_at = NOW() - INTERVAL '1 second'"
+            )
+        assert repo.claim_job(job_id=job_id, worker_id="same-worker") is not None
+        assert not repo.renew_job_lease(
+            job_id, worker_id="same-worker", generation=1, lease_seconds=30
+        )
+        assert not repo.mark_job_succeeded(job_id, {}, worker_id="same-worker", generation=1)
+        assert repo.mark_job_succeeded(
+            job_id, {"winner": True}, worker_id="same-worker", generation=2
+        )
+        assert (
+            repo.mark_job_retry_or_failed(
+                job_id=job_id,
+                error="late error",
+                error_class="transient",
+                backoff_seconds=1,
+                worker_id="same-worker",
+                generation=1,
+            )
+            == "lease_lost"
+        )
+        assert repo.list_jobs()[0]["status"] == "succeeded"
+        # Manual DLQ retry resets attempts, but must not reuse an old fence.
+        reset_job = repo.enqueue_eval_job(payload={"suite": "status"})
+        assert repo.claim_job(job_id=reset_job, worker_id="same-worker") is not None
+        assert (
+            repo.mark_job_retry_or_failed(
+                job_id=reset_job,
+                error="permanent",
+                error_class="permanent",
+                backoff_seconds=1,
+                worker_id="same-worker",
+                generation=1,
+            )
+            == "failed"
+        )
+        repo.retry_failed_job(reset_job, operator_id="operator")
+        replacement = repo.claim_job(job_id=reset_job, worker_id="same-worker")
+        assert replacement is not None and replacement["attempts"] == 1
+        assert replacement["lease_generation"] == 2
+        assert not repo.mark_job_succeeded(reset_job, {}, worker_id="same-worker", generation=1)
+        assert repo.mark_job_succeeded(reset_job, {}, worker_id="same-worker", generation=2)
+    finally:
+        repo.close()
+
+
+def test_execution_budget_does_not_retry_a_running_thread() -> None:
+    import time
+    from unittest.mock import Mock
+
+    repo = Mock()
+    repo.renew_job_lease.return_value = True
+    worker = JobWorker(repo, Mock(), LocalRecordingNotificationAdapter(), lease_seconds=1)
+    actions = []
+
+    def slow_action() -> dict[str, object]:
+        time.sleep(0.4)
+        actions.append("completed")
+        return {"done": True}
+
+    try:
+        result = worker._run_with_timeout(slow_action, 0.01, job_id="job", generation=1)
+        assert result == {"done": True}
+        assert actions == ["completed"]
+        repo.renew_job_lease.assert_called_once()
+        repo.mark_job_retry_or_failed.assert_not_called()
+    finally:
+        worker.close()

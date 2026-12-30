@@ -8,6 +8,7 @@ class AgentState(TypedDict, total=False):
 
     trace_id: str
     idempotency_key: str
+    lease_token: str
     order_id: str
     customer_id: str
     channel: str

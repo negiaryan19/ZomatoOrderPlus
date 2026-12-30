@@ -202,9 +202,10 @@ class OpenAICompatibleLLMClient:
         payload: dict[str, object] = {
             "model": self.model_name,
             "messages": [{"role": m.role, "content": m.content} for m in messages],
-            "temperature": 0.1,
+            "temperature": 0.0 if response_model is not None else 0.1,
         }
         if response_model is not None:
+            payload["max_tokens"] = 280
             payload["response_format"] = {
                 "type": "json_schema",
                 "json_schema": {

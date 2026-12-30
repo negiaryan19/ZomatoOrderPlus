@@ -366,7 +366,9 @@ async def test_langgraph_agent_normal_injection_and_fallback(tmp_path: Path) -> 
         message="bhai 50 min ho gaye, khana thanda aaya, refund chahiye",
     )
     assert normal["decision"]["action"] == "ISSUE_CREDIT"
-    assert normal["action_result"]["final_credit_inr"] == 150
+    # Phase 4 RAG now retrieves both CX-COLD-1.1 (25% = ₹150) and CX-REF-2.3 (20% = ₹120);
+    # deterministic guardrails enforce the strictest eligible cap: min(₹150, ₹120) = ₹120.
+    assert normal["action_result"]["final_credit_inr"] == 120
     assert normal["decision"]["language"] == "hinglish"
     assert [call["name"] for call in normal["tool_calls"]] == [
         "predict_order_risk",

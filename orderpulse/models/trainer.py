@@ -486,7 +486,7 @@ def compute_secondary_diagnostics(
 def _prob_to_logits(probs: NDArray[np.floating]) -> NDArray[np.float32]:
     """Convert probabilities in (0, 1) to numerically stable log-odds logits."""
     clipped = np.clip(np.asarray(probs, dtype=np.float64), 1e-6, 1.0 - 1e-6)
-    return np.log(clipped / (1.0 - clipped)).astype(np.float32)
+    return np.asarray(np.log(clipped / (1.0 - clipped)), dtype=np.float32)
 
 
 def _mask_live_order_dataset(dataset: OrderDataset) -> OrderDataset:

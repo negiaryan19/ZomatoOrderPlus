@@ -79,3 +79,10 @@ jobs:
             echo "ERROR: UI compose overlay must publish port 8501"
             exit 1
           fi
+          PYTHONPATH=. .venv/bin/python ops/verify_staging_compose.py
+
+      - name: Build and smoke test production Docker services
+        run: |
+          docker build -t orderpulse:ci .
+          docker run --rm --network host -e APP_ENV=production -e API_AUTH_TOKEN=ci-container-test-only -e LEDGER_BACKEND=postgres -e DATABASE_URL="$ORDERPULSE_TEST_POSTGRES_URL" orderpulse:ci python -m orderpulse.cli db migrate
+          docker run --rm --network host -e APP_ENV=production -e API_AUTH_TOKEN=ci-container-test-only -e LEDGER_BACKEND=postgres -e DATABASE_URL="$ORDERPULSE_TEST_POSTGRES_URL" -e REDIS_URL="$ORDERPULSE_TEST_REDIS_URL" orderpulse:ci python -m orderpulse.cli worker --once
