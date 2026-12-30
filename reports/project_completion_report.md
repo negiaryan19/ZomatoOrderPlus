@@ -29,24 +29,25 @@
 
 | Gate | Status | Measured Output |
 | :--- | :--- | :--- |
-| Ruff lint & format | **PASS** | `All checks passed!`, `81 files already formatted` |
-| Mypy strict (`orderpulse/`) | **PASS** | `Success: no issues found in 66 source files` |
-| Full pytest + coverage (live PG17 + Redis8) | **PASS** | **`86/86` passed, `86.61%` coverage** (`>= 80%`) |
-| 7-Tab Streamlit `AppTest` smoke | **PASS** | Zero exceptions; all 7 tabs rendered |
-| Migration `001→002→003` + checksum + SQLite import | **PASS** | Real PostgreSQL `17.12` |
-| Backup & restore (`pg_dump -Fc` / `pg_restore`) | **PASS** | Restored temp DB matched exact credit totals & `0` invariant violations |
-| Multi-process recovery & HTTP load (`2` APIs + outbox + `2` workers) | **PASS** | See [phase3_load_test.md](phase3_load_test.md) & [phase3_recovery_test.md](phase3_recovery_test.md) (`0%` errors, `P95 2.42 ms` risk seq / `241.54 ms` offline agent / `42.81 ms` replay) |
-| Compose validation (base, UI, staging) | **PASS** | `ALL_COMPOSE_CONFIGS_OK` |
-| `docker compose up --build` runtime smoke | **SKIPPED locally** | Docker daemon stopped & `4.2 GiB` free disk |
+| Ruff lint & format | **PASS** | `All checks passed!`, `81 files already formatted` (`ruff 0.17.7`) |
+| Mypy strict (`orderpulse/`) | **PASS** | `Success: no issues found in 66 source files` (`mypy 2.5.0`) |
+| Full pytest + coverage (live PG17.12 + Redis 8.12.2) | **PASS** | **`88/88` passed (`0` skipped), `86.89%` coverage** (`>= 80%`) |
+| 7-Tab Streamlit `AppTest` + HTML smoke | **PASS** *(browser **BLOCKED**)* | Zero exceptions; all 7 tabs rendered; Chrome remote debugging unavailable |
+| Migration `001→002→003` + checksum + SQLite import | **PASS** | Real PostgreSQL `17.12` (host + containerized) |
+| Backup & restore (`pg_dump -Fc` / `pg_restore`) | **PASS** | Restored temp DB matched exact totals (`5|305`) & `0` invariant violations |
+| Multi-process recovery & HTTP load (`2` APIs + outbox + `2` workers) | **PASS** | Host & containerized (`0%` errors, risk seq P95 `5.31 ms` / offline agent P95 `427.10 ms` / replay P95 `52.96 ms`, drain `0.513 s`); see [docker_runtime_verification.md](docker_runtime_verification.md) |
+| Compose validation (base, UI, staging, verify) | **PASS** | All `4` configs valid; staging fails closed on missing required env vars |
+| `docker compose up --build` runtime smoke | **VERIFIED** | Full isolated stack (`op-verify-20261227`) built, tested, secret-scanned (`ZERO_CREDENTIAL_LEAKS_IN_LOGS`), and torn down cleanly; see [docker_runtime_verification.md](docker_runtime_verification.md) & [final_verification_checklist.md](final_verification_checklist.md) |
 
 ## 3. Honest Remaining Targets, Blockers & Manual Steps
 
 - **Do NOT claim full production launch:** The following remain external/manual actions:
   1. **Cloud staging deployment:** Needs cloud account/project ID, Secret Manager credentials, budget approval (~`\$30–\$100/month`), and approval before publishing.
-  2. **Local Docker container runtime smoke:** Run `docker compose -f docker-compose.yml -f docker-compose.ui.yml up --build` on a host with Docker running and sufficient disk.
-  3. **Human review scoring:** `reports/human_review_template.csv` has `36` blank rows (`PENDING_HUMAN_REVIEW`).
-  4. **Valid external LLM API key / GPU `8B+` model:** Required to benchmark `openai`/`anthropic`/`gemini` and run the independent non-self LLM judge.
-  5. **Real notification provider:** Currently `local_recording` only (zero real customer messages).
-  6. **Carried-forward ML/RAG targets:** Phase 1 `MAE 4.0491` (`<= 4.0`) & `PR-AUC 0.4956` (`>= 0.70`, train-only linear promise diagnostic `0.7011`); Phase 2 raw-chat `Recall@3` (`0.6083` dev after fix; curated RAG `0.975`) and `ollama qwen2.5:1.5b` CPU `auto-res 0.1875` / `P95 7.57 s`.
-  7. **Distributed rate limiter:** `SlidingWindowRateLimiter` remains in-memory per API replica.
-  8. **Local `.venv` on iCloud Desktop:** Use a venv outside `~/Desktop` (or `make PYTHON=$VENV/python dashboard`) to avoid iCloud `Errno 60` timeouts.
+  2. **Interactive browser walkthrough:** Chrome remote debugging was unavailable on host (`DevToolsActivePort` `ENOENT`); headless `AppTest` + `/_stcore/health` + HTML smoke passed.
+  3. **Docker rebuild note for `worker.py` retry fix:** `orderpulse/jobs/worker.py` (`ensure_group()` moved inside retry loop) was added after the 2nd local image rebuild due to tight host disk space (`1.5 GiB` free on `/System/Volumes/Data`); verified via unit regression test + GitHub CI.
+  4. **Human review scoring:** `reports/human_review_template.csv` has `36` blank rows (`PENDING_HUMAN_REVIEW`).
+  5. **Valid external LLM API key / GPU `8B+` model:** Required to benchmark `openai`/`anthropic`/`gemini` and run the independent non-self LLM judge.
+  6. **Real notification provider:** Currently `local_recording` only (zero real customer messages).
+  7. **Carried-forward ML/RAG targets:** Phase 1 `MAE 4.0491` (`<= 4.0`) & `PR-AUC 0.4956` (`>= 0.70`, train-only linear promise diagnostic `0.7011`); Phase 2 raw-chat `Recall@3` (`0.6083` dev after fix; curated RAG `0.975`) and `ollama qwen2.5:1.5b` CPU `auto-res 0.1875` / `P95 7.57 s`.
+  8. **Distributed rate limiter:** `SlidingWindowRateLimiter` remains in-memory per API replica.
+  9. **Local `.venv` & Desktop bind mounts on iCloud:** Use a venv outside `~/Desktop` and avoid host-mounting `~/Desktop/data/policies` into Docker (VirtioFS `Errno 5`).

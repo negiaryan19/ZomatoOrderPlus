@@ -261,12 +261,15 @@ class JobWorker:
             signal.signal(signal.SIGTERM, _handle_sig)
             signal.signal(signal.SIGINT, _handle_sig)
 
-        self.broker.ensure_group()
+        group_ready = False
         _logger.info("job_worker_started", worker_id=self.worker_id)
         last_recovery = 0.0
         try:
             while not self._stop_event.is_set():
                 try:
+                    if not group_ready:
+                        self.broker.ensure_group()
+                        group_ready = True
                     now = time.monotonic()
                     if now - last_recovery >= 5.0:
                         self.recover_and_dispatch_due()

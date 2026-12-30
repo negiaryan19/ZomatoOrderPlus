@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import uuid
@@ -47,6 +48,13 @@ def _sanitize_audit_text(text: str, limit: int = 240) -> str:
     return mask_pii(text).strip()[:limit]
 
 
+def _safe_rollback(conn: psycopg.Connection[Any]) -> None:
+    """Roll back only healthy open connections so dead sockets never mask root errors."""
+    if not conn.closed and not conn.broken:
+        with contextlib.suppress(psycopg.Error):
+            conn.rollback()
+
+
 class PostgresLedgerRepository:
     """Bounded-pool PostgreSQL repository enforcing financial, idempotency, outbox, and job invariants."""
 
@@ -79,6 +87,7 @@ class PostgresLedgerRepository:
             min_size=min_size,
             max_size=max_size,
             timeout=connect_timeout_s,
+            check=ConnectionPool.check_connection,
             kwargs=conn_kwargs,
             open=True,
         )
@@ -93,7 +102,7 @@ class PostgresLedgerRepository:
             with self._pool.connection(timeout=timeout_s) as conn, conn.cursor() as cur:
                 cur.execute("SELECT 1 AS ok")
                 row = cur.fetchone()
-                conn.rollback()
+                _safe_rollback(conn)
             return (bool(row and row["ok"] == 1), "ok")
         except Exception as exc:
             return False, mask_pii(type(exc).__name__)
@@ -119,7 +128,7 @@ class PostgresLedgerRepository:
         with self._pool.connection() as conn, conn.cursor() as cur:
             cur.execute("SELECT payload_json FROM credit_ledger ORDER BY id ASC")
             rows = cur.fetchall()
-            conn.rollback()
+            _safe_rollback(conn)
         out: list[dict[str, object]] = []
         for row in rows:
             val = row["payload_json"]
@@ -198,7 +207,7 @@ class PostgresLedgerRepository:
                 conn.commit()
                 return inserted
             except Exception:
-                conn.rollback()
+                _safe_rollback(conn)
                 raise
 
     def get_order_credit_total(self, order_id: str) -> int:
@@ -209,7 +218,7 @@ class PostgresLedgerRepository:
                 (order_id,),
             )
             row = cur.fetchone()
-            conn.rollback()
+            _safe_rollback(conn)
         return int(row["total"]) if row is not None else 0
 
     def get_committed_entry(self, operation_id: str) -> dict[str, object] | None:
@@ -220,7 +229,7 @@ class PostgresLedgerRepository:
                 (operation_id,),
             )
             row = cur.fetchone()
-            conn.rollback()
+            _safe_rollback(conn)
         if row is None or not isinstance(row["payload_json"], dict):
             return None
         return cast(dict[str, object], row["payload_json"])
@@ -294,7 +303,7 @@ class PostgresLedgerRepository:
                 conn.commit()
                 return imported
             except Exception:
-                conn.rollback()
+                _safe_rollback(conn)
                 raise
 
     @staticmethod
@@ -352,7 +361,7 @@ class PostgresLedgerRepository:
                     )
                 conn.commit()
             except Exception:
-                conn.rollback()
+                _safe_rollback(conn)
                 raise
 
     def list_escalations(
@@ -379,7 +388,7 @@ class PostgresLedgerRepository:
                     (safe_limit,),
                 )
             rows = cur.fetchall()
-            conn.rollback()
+            _safe_rollback(conn)
         return [self._row_to_ticket(r) for r in rows]
 
     def resolve_escalation(
@@ -509,7 +518,7 @@ class PostgresLedgerRepository:
                         )
                 conn.commit()
             except Exception:
-                conn.rollback()
+                _safe_rollback(conn)
                 raise
         return self._row_to_ticket(updated), ledger_entry
 
@@ -617,7 +626,7 @@ class PostgresLedgerRepository:
                 conn.commit()
                 return None
             except Exception:
-                conn.rollback()
+                _safe_rollback(conn)
                 raise
 
     def release_failed_operation(
@@ -652,7 +661,7 @@ class PostgresLedgerRepository:
                     )
                 conn.commit()
             except Exception:
-                conn.rollback()
+                _safe_rollback(conn)
                 raise
 
     def commit_resolution_bundle(
@@ -852,7 +861,7 @@ class PostgresLedgerRepository:
                         fail_before_commit_hook()
                 conn.commit()
             except Exception:
-                conn.rollback()
+                _safe_rollback(conn)
                 raise
         return final_decision, action_result
 
@@ -1008,7 +1017,7 @@ class PostgresLedgerRepository:
                 conn.commit()
                 return [dict(r) for r in rows]
             except Exception:
-                conn.rollback()
+                _safe_rollback(conn)
                 raise
 
     def mark_outbox_published(self, event_id: str) -> None:
@@ -1031,7 +1040,7 @@ class PostgresLedgerRepository:
                     )
                 conn.commit()
             except Exception:
-                conn.rollback()
+                _safe_rollback(conn)
                 raise
 
     def mark_outbox_retry(self, event_id: str, error: str, delay_seconds: float) -> str:
@@ -1059,7 +1068,7 @@ class PostgresLedgerRepository:
                 conn.commit()
                 return str(row["status"]) if row else "FAILED"
             except Exception:
-                conn.rollback()
+                _safe_rollback(conn)
                 raise
 
     def enqueue_eval_job(
@@ -1120,7 +1129,7 @@ class PostgresLedgerRepository:
                     )
                 conn.commit()
             except Exception:
-                conn.rollback()
+                _safe_rollback(conn)
                 raise
         return job_id
 
@@ -1178,7 +1187,7 @@ class PostgresLedgerRepository:
                 conn.commit()
                 return dict(claimed) if claimed else None
             except Exception:
-                conn.rollback()
+                _safe_rollback(conn)
                 raise
 
     def mark_job_succeeded(self, job_id: str, result: dict[str, object]) -> None:
@@ -1204,7 +1213,7 @@ class PostgresLedgerRepository:
                     )
                 conn.commit()
             except Exception:
-                conn.rollback()
+                _safe_rollback(conn)
                 raise
 
     def mark_job_retry_or_failed(
@@ -1249,7 +1258,7 @@ class PostgresLedgerRepository:
                 conn.commit()
                 return str(row["status"]) if row else "failed"
             except Exception:
-                conn.rollback()
+                _safe_rollback(conn)
                 raise
 
     def reclaim_expired_jobs(self, limit: int = 50) -> list[dict[str, object]]:
@@ -1287,7 +1296,7 @@ class PostgresLedgerRepository:
                 conn.commit()
                 return [dict(r) for r in rows]
             except Exception:
-                conn.rollback()
+                _safe_rollback(conn)
                 raise
 
     def claim_due_retry_jobs(
@@ -1327,7 +1336,7 @@ class PostgresLedgerRepository:
                 conn.commit()
                 return [dict(r) for r in rows]
             except Exception:
-                conn.rollback()
+                _safe_rollback(conn)
                 raise
 
     def list_jobs(self, status: str | None = None, limit: int = 50) -> list[dict[str, object]]:
@@ -1358,7 +1367,7 @@ class PostgresLedgerRepository:
                     (safe_limit,),
                 )
             rows = cur.fetchall()
-            conn.rollback()
+            _safe_rollback(conn)
         return [
             {k: (v.isoformat() if isinstance(v, datetime) else v) for k, v in dict(r).items()}
             for r in rows
@@ -1442,7 +1451,7 @@ class PostgresLedgerRepository:
                     for k, v in dict(updated).items()
                 }
             except Exception:
-                conn.rollback()
+                _safe_rollback(conn)
                 raise
 
     def get_notification_by_event(self, event_id: str) -> dict[str, object] | None:
@@ -1453,7 +1462,7 @@ class PostgresLedgerRepository:
                 (event_id,),
             )
             row = cur.fetchone()
-            conn.rollback()
+            _safe_rollback(conn)
         return dict(row) if row else None
 
     def mark_notification_delivered(
@@ -1487,7 +1496,7 @@ class PostgresLedgerRepository:
                 conn.commit()
                 return updated
             except Exception:
-                conn.rollback()
+                _safe_rollback(conn)
                 raise
 
     def mark_notification_attempt_failed(
@@ -1518,7 +1527,7 @@ class PostgresLedgerRepository:
                     )
                 conn.commit()
             except Exception:
-                conn.rollback()
+                _safe_rollback(conn)
                 raise
 
     def list_notifications(
@@ -1555,7 +1564,7 @@ class PostgresLedgerRepository:
                     (safe_limit,),
                 )
             rows = cur.fetchall()
-            conn.rollback()
+            _safe_rollback(conn)
         return [
             {k: (v.isoformat() if isinstance(v, datetime) else v) for k, v in dict(r).items()}
             for r in rows
@@ -1588,7 +1597,7 @@ class PostgresLedgerRepository:
                 """
             )
             orphan = int((cur.fetchone() or {"orphan": 0})["orphan"])
-            conn.rollback()
+            _safe_rollback(conn)
         return {
             "duplicate_autonomous_credit_orders": dup_orders,
             "negative_credit_rows": neg,
@@ -1651,7 +1660,7 @@ class PostgresLedgerRepository:
                 }
                 for r in cur.fetchall()
             ]
-            conn.rollback()
+            _safe_rollback(conn)
 
         invariants = self.check_financial_invariants()
         return {
@@ -1700,7 +1709,7 @@ class PostgresLedgerRepository:
                     (safe_limit,),
                 )
             rows = cur.fetchall()
-            conn.rollback()
+            _safe_rollback(conn)
         return [
             {k: (v.isoformat() if isinstance(v, datetime) else v) for k, v in dict(r).items()}
             for r in rows
@@ -1759,7 +1768,7 @@ class PostgresLedgerRepository:
                     row = cur.fetchone()
                 conn.commit()
             except Exception:
-                conn.rollback()
+                _safe_rollback(conn)
                 raise
         if row is None:
             raise RuntimeError("Feedback insert did not return a row")
@@ -1780,7 +1789,7 @@ class PostgresLedgerRepository:
                 (safe_limit,),
             )
             rows = cur.fetchall()
-            conn.rollback()
+            _safe_rollback(conn)
         return [
             {k: (v.isoformat() if isinstance(v, datetime) else v) for k, v in dict(r).items()}
             for r in rows

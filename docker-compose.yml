@@ -35,6 +35,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+    healthcheck:
+      disable: true
     restart: "no"
 
   orderpulse-api:
@@ -91,6 +93,18 @@ services:
         condition: service_healthy
       orderpulse-migrate:
         condition: service_completed_successfully
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import os, psycopg, redis; psycopg.connect(os.environ['DATABASE_URL'], connect_timeout=2).close(); redis.Redis.from_url(os.environ['REDIS_URL'], socket_connect_timeout=2, socket_timeout=2).ping()",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
     stop_grace_period: 20s
 
   orderpulse-worker:
@@ -114,6 +128,18 @@ services:
         condition: service_healthy
       orderpulse-migrate:
         condition: service_completed_successfully
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import os, psycopg, redis; psycopg.connect(os.environ['DATABASE_URL'], connect_timeout=2).close(); redis.Redis.from_url(os.environ['REDIS_URL'], socket_connect_timeout=2, socket_timeout=2).ping()",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
     stop_grace_period: 30s
 
 volumes:

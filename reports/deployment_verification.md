@@ -1,6 +1,6 @@
 # OrderPulse — Deployment Readiness & Verification Report
 
-> **Verification Date:** 2026-12-27 · **Branch:** `feat/project-completion`
+> **Verification Date:** 2026-12-27 · **Branch:** `verify/docker-runtime-and-final-gates` (PR #16 merged at `8027e14`)
 
 ## 1. Local & Staging Infrastructure Artifacts
 
@@ -17,12 +17,16 @@
 
 ## 2. Container Runtime Smoke vs Real Service Verification
 
-- **`docker compose up --build` runtime smoke:** **SKIPPED locally** — Docker daemon is stopped and host `/` has `4.2 GiB` free disk (`Docker.raw` already consumes disk space). Do **not** claim container startup passed locally until run on a host with Docker running and sufficient disk.
-- **Real PostgreSQL `17.12` + Redis `8.12.2` verification:** **PASSED** via ephemeral local Homebrew clusters (stopped cleanly after testing):
+- **`docker compose up --build` runtime smoke:** **VERIFIED** in isolated project `op-verify-20261227` (PostgreSQL `17-alpine`, Redis `7-alpine`, `orderpulse-migrate`, `2×` API containers, `orderpulse-outbox`, `2×` workers, `orderpulse-dashboard`), then cleanly torn down with zero unrelated containers/volumes touched. Full details: [docker_runtime_verification.md](docker_runtime_verification.md).
+  - *MacOS VirtioFS caveat:* Use the image's baked-in `/app/data/policies/` rather than host-mounting from iCloud-synced `~/Desktop`.
+  - *Image rebuild note:* The `orderpulse/jobs/worker.py` `ensure_group()` retry-loop fix landed after the 2nd local image rebuild due to tight host disk space (`1.5 GiB` free on `/System/Volumes/Data`); verified via unit regression test + GitHub CI.
+  - *Interactive browser check:* **BLOCKED** — Chrome remote debugging unavailable (`DevToolsActivePort` `ENOENT`); 7-tab Streamlit `AppTest` + `/_stcore/health` + HTML smoke passed.
+- **Real PostgreSQL `17.12` + Redis `8.12.2` verification:** **PASSED** via both isolated Docker runtime and ephemeral local Homebrew clusters (stopped cleanly after testing):
+  - **`88/88` pytest passed (`0` skipped, `86.89%` coverage)**, `ruff check`/`format`, `mypy --strict` (`66` files) clean.
   - Versioned migration upgrade `001` → `002` → `003` (`agent_feedback`), checksum tamper rejection.
   - Read-only SQLite-to-PostgreSQL import (`--dry-run`, real import, repeat-run idempotency, conflict rollback, source SHA-256 unchanged).
-  - Real `pg_dump -Fc` backup & `pg_restore` into a separate temporary database verified exact credit totals, delivered notifications, and `0` financial invariant violations.
-  - Multi-process load test (`2` uvicorn APIs + `1` outbox + `2` workers): see [phase3_load_test.md](phase3_load_test.md) and [phase3_recovery_test.md](phase3_recovery_test.md).
+  - Real `pg_dump -Fc` backup & `pg_restore` into a separate temporary database verified exact credit totals (`5|305` in Docker, matching host test) and `0` financial invariant violations.
+  - Multi-process load test (`2` APIs + `1` outbox + `2` workers): see [docker_runtime_verification.md](docker_runtime_verification.md), [phase3_load_test.md](phase3_load_test.md), and [phase3_recovery_test.md](phase3_recovery_test.md).
 
 ## 3. Cloud Staging Environment Status
 

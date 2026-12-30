@@ -9,6 +9,10 @@ __pycache__/
 htmlcov/
 coverage.xml
 .env
+.env.*
+!.env.example
+deploy/.env.*
+!deploy/.env.staging.example
 data/raw/
 data/processed/
 artifacts/*.jsonl
