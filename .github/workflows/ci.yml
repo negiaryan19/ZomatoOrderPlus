@@ -50,11 +50,8 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Create venv and install dependencies
-        run: |
-          uv venv --clear --python 3.12
-          uv pip install --python .venv/bin/python --default-index https://download.pytorch.org/whl/cpu --index https://pypi.org/simple "torch>=2.0"
-          uv pip install --python .venv/bin/python -e ".[dev,ui]"
+      - name: Install locked dependencies
+        run: uv sync --locked --all-extras
 
       - name: Lint and format check (ruff)
         run: |

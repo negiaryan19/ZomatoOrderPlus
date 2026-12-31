@@ -35,6 +35,10 @@ dependencies = [
 orderpulse = "orderpulse.cli:main"
 
 [project.optional-dependencies]
+training = [
+    "optuna>=4.0,<5.0",
+    "catboost>=1.2,<2.0",
+]
 dev = [
     "pytest>=8.2",
     "pytest-asyncio>=0.23",
@@ -123,3 +127,13 @@ omit = ["tests/*"]
 [tool.coverage.report]
 show_missing = true
 fail_under = 80
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = [
+    { index = "pytorch-cpu", marker = "sys_platform == 'linux'" },
+]
