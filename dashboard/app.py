@@ -959,7 +959,11 @@ def main() -> None:
         st.subheader("Human Review Workspace (Blind Evaluation)")
         template_csv = reports_dir / "human_review_template.csv"
         responses_csv = reports_dir / "human_review_responses.csv"
-        review_rows = load_review_rows(template_csv, responses_csv)
+        try:
+            review_rows = load_review_rows(template_csv, responses_csv)
+        except ValueError as exc:
+            st.error(f"Human-review files could not be loaded: {exc}")
+            st.stop()
 
         if not review_rows:
             st.info(

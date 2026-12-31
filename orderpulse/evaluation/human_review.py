@@ -188,11 +188,20 @@ def validate_review_row(row: dict[str, str]) -> list[str]:
 
 
 def load_review_rows(template_csv: Path, responses_csv: Path | None = None) -> list[dict[str, str]]:
-    """Load template rows merged with any persisted reviewer submissions (keyed by ``review_id``)."""
+    """Merge reviews only when their IDs and immutable evaluation context match."""
     if not template_csv.exists():
         return []
     with template_csv.open("r", encoding="utf-8", newline="") as fh:
         base_rows = [{k: str(v or "") for k, v in r.items()} for r in csv.DictReader(fh)]
+
+    base_by_id: dict[str, dict[str, str]] = {}
+    for row in base_rows:
+        rid = row.get("review_id", "").strip()
+        if not rid:
+            raise ValueError("Missing review_id in human-review template.")
+        if rid in base_by_id:
+            raise ValueError(f"Duplicate review_id in human-review template: {rid}")
+        base_by_id[rid] = row
 
     if responses_csv is None or not responses_csv.exists():
         return base_rows
@@ -201,8 +210,23 @@ def load_review_rows(template_csv: Path, responses_csv: Path | None = None) -> l
         saved_by_id: dict[str, dict[str, str]] = {}
         for r in csv.DictReader(fh):
             rid = str(r.get("review_id", "")).strip()
-            if rid:
-                saved_by_id[rid] = {k: str(v or "") for k, v in r.items()}
+            if not rid:
+                raise ValueError("Missing review_id in saved human-review responses.")
+            if rid in saved_by_id:
+                raise ValueError(f"Duplicate review_id in saved human-review responses: {rid}")
+            if rid not in base_by_id:
+                raise ValueError(f"Unknown review_id in saved human-review responses: {rid}")
+            saved = {k: str(v or "") for k, v in r.items()}
+            for col in HUMAN_REVIEW_COLUMNS:
+                if col in (*REQUIRED_REVIEW_COLUMNS, "notes"):
+                    continue
+                if saved.get(col, "") != base_by_id[rid].get(col, ""):
+                    raise ValueError(
+                        f"Review context mismatch for {rid} ({col}). "
+                        "Use responses from this exact evaluation template, or archive the "
+                        "old responses and start a separate review. No scores were changed."
+                    )
+            saved_by_id[rid] = saved
 
     merged: list[dict[str, str]] = []
     for row in base_rows:

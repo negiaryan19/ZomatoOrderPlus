@@ -2,6 +2,8 @@
 
 OrderPulse predicts live food-delivery delay and SLA breach risk (`OrderPulseNet`), retrieves exact refund & SLA policy clauses (`HybridRetriever`), and resolves customer disputes safely inside 6-layer deterministic guardrails served via async FastAPI.
 
+**Current verification and remaining acceptance gates:** see the [acceptance handoff](reports/acceptance_handoff.md). Historical phase reports below are snapshots; passing software checks does not mean all model-quality or human-review targets are met.
+
 ## Quickstart (< 5 Commands)
 
 ```bash

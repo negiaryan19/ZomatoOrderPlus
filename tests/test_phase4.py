@@ -15,6 +15,7 @@ from orderpulse.core.schemas import PolicyChunk
 from orderpulse.evaluation.human_review import (
     HUMAN_REVIEW_COLUMNS,
     compute_human_auto_agreement,
+    load_review_rows,
     save_review_submission,
     validate_review_row,
 )
@@ -166,6 +167,37 @@ def test_human_review_status_lifecycle_validation_and_case_alignment(tmp_path: P
         compute_human_auto_agreement(dup_path)
 
 
+@pytest.mark.parametrize(
+    "changed_column", ["case_id", "agent_message", "order_summary", "agent_credit_inr"]
+)
+def test_human_review_rejects_responses_from_other_evaluation(
+    tmp_path: Path, changed_column: str
+) -> None:
+    template = tmp_path / "template.csv"
+    responses = tmp_path / "responses.csv"
+    rows = _sample_hr_rows()
+    _write_hr_csv(template, rows)
+    rows[0][changed_column] = "different evaluation context"
+    rows[0]["reviewer_id"] = "independent-reviewer"
+    _write_hr_csv(responses, rows)
+    before = responses.read_bytes()
+    with pytest.raises(ValueError, match="Review context mismatch"):
+        load_review_rows(template, responses)
+    assert responses.read_bytes() == before
+
+
+@pytest.mark.parametrize("invalid_id", ["HR-001", "HR-999", ""])
+def test_human_review_rejects_ambiguous_response_ids(tmp_path: Path, invalid_id: str) -> None:
+    template = tmp_path / "template.csv"
+    responses = tmp_path / "responses.csv"
+    rows = _sample_hr_rows()
+    _write_hr_csv(template, rows)
+    rows[1]["review_id"] = invalid_id
+    _write_hr_csv(responses, rows)
+    with pytest.raises(ValueError, match="review_id"):
+        load_review_rows(template, responses)
+
+
 def test_rag_intent_extraction_disambiguation_and_safety() -> None:
     # Cold drink missing must NOT trigger cold_food
     drink = extract_complaint_intents("My cold drink bottle is missing from the burger meal.")
@@ -296,6 +328,16 @@ def test_prompt_v2_and_blind_human_review_dashboard_tab(
     m_map = {m.label: m.value for m in at_reload.metric}
     assert m_map["Review status"] == "In progress"
     assert m_map["Completed cases"] == "1 / 36"
+
+    # A regenerated template must fail visibly instead of carrying over old scores.
+    template_path = tmp_reports / "human_review_template.csv"
+    rows = load_review_rows(template_path)
+    rows[0]["agent_message"] = "A different model response requiring a fresh review."
+    _write_hr_csv(template_path, rows)
+    at_reload.run()
+    assert not at_reload.exception
+    assert any("Review context mismatch" in error.value for error in at_reload.error)
+    assert not any(button.label == "Save and next" for button in at_reload.button)
 
 
 def test_phase2_eval_propagates_timeout_to_http_client(
