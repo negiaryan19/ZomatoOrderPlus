@@ -1,10 +1,11 @@
 .PHONY: install dev-data data rag-index train eval live-eval shadow-eval drift serve dashboard test lint format typecheck check clean all
 
-PYTHON ?= .venv/bin/python
+VENV ?= $(if $(UV_PROJECT_ENVIRONMENT),$(UV_PROJECT_ENVIRONMENT),.venv)
+PYTHON ?= $(VENV)/bin/python
 UV ?= uv
 
 install:
-	$(UV) pip install -e ".[dev,ui]"
+	$(UV) sync --locked --all-extras
 
 dev-data:
 	$(PYTHON) -m orderpulse.data.dev_seed
@@ -42,15 +43,15 @@ test:
 	$(PYTHON) -m pytest -q --cov=orderpulse
 
 lint:
-	.venv/bin/ruff check orderpulse tests dashboard
-	.venv/bin/ruff format --check orderpulse tests dashboard
+	$(VENV)/bin/ruff check orderpulse tests dashboard
+	$(VENV)/bin/ruff format --check orderpulse tests dashboard
 
 format:
-	.venv/bin/ruff check --fix orderpulse tests dashboard
-	.venv/bin/ruff format orderpulse tests dashboard
+	$(VENV)/bin/ruff check --fix orderpulse tests dashboard
+	$(VENV)/bin/ruff format orderpulse tests dashboard
 
 typecheck:
-	.venv/bin/mypy --strict orderpulse/
+	$(VENV)/bin/mypy --strict orderpulse/
 
 check: lint typecheck test
 

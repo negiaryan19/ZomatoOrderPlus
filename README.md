@@ -2,23 +2,46 @@
 
 OrderPulse predicts live food-delivery delay and SLA breach risk (`OrderPulseNet`), retrieves exact refund & SLA policy clauses (`HybridRetriever`), and resolves customer disputes safely inside 6-layer deterministic guardrails served via async FastAPI.
 
-**Current verification and remaining acceptance gates:** see the [acceptance handoff](reports/acceptance_handoff.md). Historical phase reports below are snapshots; passing software checks does not mean all model-quality or human-review targets are met.
+**Current showcase summary & acceptance status:** see the [showcase results summary](reports/showcase_summary.md) and [acceptance handoff](reports/acceptance_handoff.md). Historical phase reports below are snapshots; passing software checks does not mean all model-quality or human-review targets are met.
 
-## Quickstart (< 5 Commands)
+## Local setup and demo
+
+Independent capstone prototype, unaffiliated with Zomato. Sample policies and
+simulated outcomes are educational fixtures, not verified company policies.
+
+Use Python 3.12 and uv. All dependencies, including optional training tools
+(Optuna and CatBoost), are resolved in `uv.lock` (Linux uses CPU-only PyTorch).
 
 ```bash
-uv venv --python 3.12 && make install
-cp .env.example .env  # optionally add LLM_API_KEY or run offline fallback / local Ollama
-make dev-data && make data   # or place Kaggle orders_base.csv in data/raw/orders_base.csv
-make rag-index && make train && make eval
-make drift                   # PSI feature drift gate (train vs. test, threshold 0.2)
-make live-eval               # live OrderPulsePredictor + active LLM eval
-# Optional once a challenger exists (note: `train --model-version v2` also promotes v2):
-# .venv/bin/orderpulse shadow-eval --champion v1 --challenger v2
-make serve                   # or make dashboard · CLI: orderpulse --help
-# Live model + active LLM eval: orderpulse eval --suite live
-# Docker (API + optional UI):   docker compose -f docker-compose.yml -f docker-compose.ui.yml up --build
+uv sync --locked --all-extras
+make check
+LLM_PROVIDER=deterministic_offline make serve
+# In a second terminal:
+make dashboard
 ```
+
+Open http://127.0.0.1:8000/docs and http://127.0.0.1:8501.
+The offline agent is a deterministic baseline, not a live LLM demonstration.
+Do not overwrite an existing `.env`; `.env.example` documents configuration.
+This demo requires the existing model, policy index and processed-data artifacts.
+
+For an environment outside an iCloud-synced Desktop directory, set an absolute
+`UV_PROJECT_ENVIRONMENT` before installation; Make targets use that environment.
+`make check` requires disposable PostgreSQL/Redis services through
+`ORDERPULSE_TEST_POSTGRES_URL` and `ORDERPULSE_TEST_REDIS_URL` for full integration
+coverage. Never point those variables at a database containing useful data.
+
+### Reproducing data and model experiments
+
+Place the authorised Kaggle CSV at `data/raw/orders_base.csv`, then run
+`make data`, `make rag-index`, `make train`, and `make eval`. These commands
+write artifacts; training may change the promoted model. Use `make dev-data`
+only for explicitly synthetic development data. Model downloads may be needed
+when the embedding model is not cached. No training or promotion is needed to
+run the already-built demo.
+
+Dependency updates: edit `pyproject.toml`, run `uv lock`, and commit both files.
+CI and `make install` use `uv sync --locked --all-extras` to prevent drift.
 
 ## Architecture
 

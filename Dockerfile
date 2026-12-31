@@ -13,11 +13,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends build-essential
     && groupadd --system orderpulse \
     && useradd --system --gid orderpulse --home-dir /home/orderpulse --create-home orderpulse
 
-COPY pyproject.toml README.md ./
+COPY pyproject.toml uv.lock README.md ./
 COPY orderpulse/ ./orderpulse/
 
-RUN pip install --no-cache-dir --upgrade pip && \
-    pip install --no-cache-dir --extra-index-url https://download.pytorch.org/whl/cpu ".[ui]"
+RUN pip install --no-cache-dir uv==0.13.6 && \
+    uv sync --locked --extra ui --no-dev
+
+ENV PATH="/app/.venv/bin:$PATH"
 
 COPY dashboard/ ./dashboard/
 COPY data/policies/ ./data/policies/
