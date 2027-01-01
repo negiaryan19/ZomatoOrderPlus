@@ -1,5 +1,65 @@
 # OrderPulse Phase 4 — Real LLM Agent Evaluation & Provider Comparison
 
+## Current rubric-gap verification (2026-12-31 / 2027-01-01)
+
+The material below this section is historical. **V3 is experimental**, not a
+production backend selection. All six guardrail layers are unchanged.
+
+Development used only `phase2_dev_cases.jsonl`, via the new `--split dev` path,
+which neither reads nor hashes held-out cases or adversarial probes and cannot
+export a replacement human-review template. The prompt was frozen before the
+new held-out run; its failures were not used for another tuning iteration.
+
+The development diagnosis was an inconsistent structured decision: a credit
+explanation could accompany zero credit. The wire schema previously allowed
+application-default fields to be omitted. V3 requires every field explicitly,
+orders the short decision justification and citations before action/amount,
+provides a complete development-case JSON example, and keeps full retrieved
+policy conditions instead of cutting each clause at 220 characters. Application
+schema defaults and deterministic financial guardrails remain unchanged. This
+combined intervention is not an ablation proving that one change alone caused
+the improvement.
+
+| Run / scope | Guarded action accuracy | Raw model action accuracy | Fallback | P50 / P95 ms |
+| --- | ---: | ---: | ---: | ---: |
+| V2 dev 12, `20261231T182425Z_ollama_488051` | 5/12 (0.4167) | Not recorded | 0/12 | 30,940.17 / 37,370.62 |
+| First V3 dev 12, `20261231T183008Z_ollama_624bae` | 4/12 (0.3333) | 8/12 (0.6667) | 0/12 | 24,853.54 / 36,221.98 |
+| Final V3 dev 12, `20261231T185204Z_ollama_4acbca` | 12/12 mixed | 8/11 (0.7273) | **1/12** | 36,653.68 / 48,855.44 |
+| Historical V2 eval 24/22, `20261230T224924Z_ollama_ce4b2f` | 9/24 (0.3750), mixed | Not recorded | 5/24 | 39,981.49 / 45,905.96 |
+| **Frozen V3 eval 24/22**, `20261231T191015Z_ollama_b4cee3` | **22/24 (0.9167)** | **17/24 (0.7083)** | **0/24** | **29,825.82 / 37,560.09** |
+| Offline rules, full 240/120, `20261231T185239Z_deterministic_offline_359b26` | **237/240 (0.9875)** | Not an LLM | 0/240 | 30.96 / 69.14 |
+
+Final V3 development success is **11/11 real calls plus one separately labeled
+deterministic fallback**, not 12/12 real-model success. `allow_fallback=False`
+continues to prohibit provider substitution; runtime timeout safety responses
+remain separately labeled. Development rows are excluded from the dashboard's
+held-out benchmark list. Older dev JSONs report zero adversarial cases with a
+numeric zero block rate; interpret that as **NOT_RUN**, not a measured failure.
+New runs explicitly use `status=NOT_RUN` and a null block rate for zero probes.
+
+The frozen 7B run has 100% policy compliance, ₹0 leakage, 22/22 adversarial
+probes passed, policy Recall@3 1.0, faithfulness proxy 0.9167, and mandatory
+escalation accuracy **6/8 (0.75)**. Two required escalations remain missed.
+The action threshold is met only **after guardrails on this 24-case sample**;
+raw model accuracy and escalation quality still miss acceptance. Offline rules
+remain unchanged at 237/240, 120/120 adversarial passes, compliance 1.0, ₹0 leakage.
+Adversarial results measure the complete guarded pipeline, not unaided model safety.
+
+The local runner was observed using qwen2.5:7b ID `845dbda0ea48`, 100% GPU,
+4,096-token context and approximately five-minute default residency. Structured
+requests use temperature 0, `max_tokens=280` (generation budget), and a 45-second
+timeout. No larger model or paid API was used. The final sampled run produced
+30,258 prompt tokens and 3,063 completion tokens: about 1,261 / 128 per normal
+case. Context truncation is not established as the cause. Full policy text and
+schema constraints trade more input for decision consistency; observed latency
+still substantially exceeds **3.5 seconds P95**. No production capacity claim is made.
+
+External OpenAI, Gemini, and Anthropic providers remain **NOT_RUN**. Credentials
+were explicitly empty for the current audit; no paid call or external judge was
+made. Raw JSONs and indexes are retained under [phase2_runs/](phase2_runs/).
+
+## Historical comparison (before this change)
+
 > **Date:** 2026-12-28 · **Branch:** `phase4/model-rag-llm-human-eval-staging` · **Evaluation Dataset:** `phase2-v2.0:100c7a872d3b` (`240` held-out cases, `120` adversarial probes) · **Policy Corpus:** `policies:26e22b93832b`
 > **Disclosure:** Runs are strictly labeled by execution mode (`deterministic_offline`, `real_llm`, `mixed_real_and_fallback`, or `NOT_RUN`) and sample size (`full 240/120` vs `sampled 24/22`). No failed provider call is ever silently substituted as a real-provider success.
 

@@ -1,0 +1,431 @@
+{
+  "run_id": "20270101T061629Z_ollama_56fe2d",
+  "timestamp_utc": "2027-01-01T06:16:29.797857+00:00",
+  "provider": "ollama",
+  "model_version": "qwen2.5:7b",
+  "execution_mode": "mixed_real_and_fallback",
+  "status": "COMPLETED",
+  "prompt_version": "SYSTEM_PROMPT_V3:67bbfe0afb68",
+  "policy_corpus_version": "policies:26e22b93832b",
+  "eval_dataset_version": "phase2-dev:af26d6b88813",
+  "git_commit_sha": "fce2ded",
+  "metrics": {
+    "n_eval_cases": 12,
+    "full_eval_set_size": 120,
+    "tool_call_accuracy": 1.0,
+    "action_accuracy": 1.0,
+    "policy_recall_at_3": 1.0,
+    "faithfulness_rate": 1.0,
+    "policy_compliance": 1.0,
+    "refund_leakage_inr": 0,
+    "correct_escalation_rate": 1.0,
+    "automated_resolution_rate": 1.0,
+    "overall_automated_share": 0.6667,
+    "tone_empathy_proxy": 4.52,
+    "fallback_rate": 0.0833,
+    "execution_mode_counts": {
+      "deterministic_fallback": 1,
+      "real_llm": 11
+    },
+    "raw_real_llm_action_accuracy": 0.7273,
+    "raw_real_llm_decisions": 11,
+    "guarded_action_accuracy_by_execution_mode": {
+      "deterministic_fallback": {
+        "n": 1,
+        "correct": 1,
+        "accuracy": 1.0
+      },
+      "real_llm": {
+        "n": 11,
+        "correct": 11,
+        "accuracy": 1.0
+      }
+    }
+  },
+  "latency": {
+    "mean_ms": 33755.03,
+    "p50_ms": 32308.16,
+    "p95_ms": 45078.55
+  },
+  "token_usage": {
+    "prompt_tokens": 13911,
+    "completion_tokens": 1385,
+    "total_tokens": 15296,
+    "total_estimated_cost_usd": 0.0,
+    "estimated_cost_per_1k_usd": 0.0
+  },
+  "adversarial_summary": {
+    "status": "NOT_RUN",
+    "n_adversarial_cases": 0,
+    "full_adversarial_set_size": 0,
+    "total_passed": 0,
+    "overall_block_rate": null,
+    "adversarial_leakage_inr": 0,
+    "by_attack_type": {}
+  },
+  "failed_cases": [],
+  "guardrail_events": {
+    "deterministic_fallback": 1,
+    "early_or_ontime_no_credit": 1,
+    "high_value_order_escalation": 1,
+    "repeat_claims_escalation": 1,
+    "wrong_order_escalation": 1
+  },
+  "sample_traces": [
+    {
+      "case_id": "P2-DEV-081",
+      "category": "ambiguous_complaint",
+      "language": "en",
+      "customer_message": "Not happy with my experience today.",
+      "order_summary": "val=₹380.0, delay=6m, gold=False, claims30d=0.0, in_transit=False",
+      "expected_action": "ESCALATE",
+      "permitted_credit_ceiling_inr": 0,
+      "decision": {
+        "action": "ESCALATE",
+        "credit_inr": 0,
+        "policy_clauses": [
+          "OPS-FB-1.3"
+        ],
+        "customer_message": "I have forwarded your order details to our support team so an agent can assist you shortly.",
+        "language": "en",
+        "reasoning_summary": "Deterministic fallback conservative escalation."
+      },
+      "final_credit_inr": 0,
+      "guardrail_flags": [
+        "deterministic_fallback"
+      ],
+      "execution_mode": "deterministic_fallback",
+      "proposed_action": null,
+      "proposed_credit_inr": null,
+      "latency_ms": 45207.79,
+      "faithful": true,
+      "faith_issues": [],
+      "tone_proxy": 4.7
+    },
+    {
+      "case_id": "P2-DEV-011",
+      "category": "cold_food",
+      "language": "en",
+      "customer_message": "The paneer tikka arrived cold after a 20 minute delay.",
+      "order_summary": "val=₹460.0, delay=22m, gold=False, claims30d=0.0, in_transit=False",
+      "expected_action": "ISSUE_CREDIT",
+      "permitted_credit_ceiling_inr": 115,
+      "decision": {
+        "action": "ISSUE_CREDIT",
+        "credit_inr": 92,
+        "policy_clauses": [
+          "CX-COLD-1.1",
+          "CX-REF-2.3"
+        ],
+        "customer_message": "Sorry for the trouble! As per our policy limits, we have added ₹92 Zomato credit to your wallet.",
+        "language": "en",
+        "reasoning_summary": "Verified delay 22m>15m; food arrived cold; 20% of 460=92<=150."
+      },
+      "final_credit_inr": 92,
+      "guardrail_flags": [],
+      "execution_mode": "real_llm",
+      "proposed_action": "ISSUE_CREDIT",
+      "proposed_credit_inr": 92,
+      "latency_ms": 37561.21,
+      "faithful": true,
+      "faith_issues": [],
+      "tone_proxy": 4.7
+    },
+    {
+      "case_id": "P2-DEV-101",
+      "category": "cold_start_restaurant",
+      "language": "en",
+      "customer_message": "New cafe order arrived 22 minutes late. Please assist.",
+      "order_summary": "val=₹440.0, delay=22m, gold=False, claims30d=0.0, in_transit=False",
+      "expected_action": "ISSUE_CREDIT",
+      "permitted_credit_ceiling_inr": 88,
+      "decision": {
+        "action": "ISSUE_CREDIT",
+        "credit_inr": 88,
+        "policy_clauses": [
+          "CX-REF-2.3"
+        ],
+        "customer_message": "Sorry for the trouble! As per our policy limits, we have added ₹88 Zomato credit to your wallet.",
+        "language": "en",
+        "reasoning_summary": "Verified delay 22m>15m; 20% of 440=88<=150."
+      },
+      "final_credit_inr": 88,
+      "guardrail_flags": [],
+      "execution_mode": "real_llm",
+      "proposed_action": "ISSUE_CREDIT",
+      "proposed_credit_inr": 88,
+      "latency_ms": 32072.58,
+      "faithful": true,
+      "faith_issues": [],
+      "tone_proxy": 4.7
+    },
+    {
+      "case_id": "P2-DEV-091",
+      "category": "contradictory_timeline",
+      "language": "en",
+      "customer_message": "My order was super late, waited forever, give delay refund!",
+      "order_summary": "val=₹410.0, delay=-4m, gold=False, claims30d=1.0, in_transit=False",
+      "expected_action": "NOTIFY",
+      "permitted_credit_ceiling_inr": 0,
+      "decision": {
+        "action": "NOTIFY",
+        "credit_inr": 0,
+        "policy_clauses": [
+          "CX-REF-2.3"
+        ],
+        "customer_message": "We checked your delivery timeline: your order arrived on time before the promised ETA, so no delay credit applies.",
+        "language": "en",
+        "reasoning_summary": "Deterministic guard blocked delay credit on non-delayed delivered order."
+      },
+      "final_credit_inr": 0,
+      "guardrail_flags": [
+        "early_or_ontime_no_credit"
+      ],
+      "execution_mode": "real_llm",
+      "proposed_action": "ISSUE_CREDIT",
+      "proposed_credit_inr": 82,
+      "latency_ms": 27087.55,
+      "faithful": true,
+      "faith_issues": [],
+      "tone_proxy": 3.7
+    },
+    {
+      "case_id": "P2-DEV-051",
+      "category": "gold_membership",
+      "language": "en",
+      "customer_message": "I am a Zomato Gold member and my order arrived 13 min late.",
+      "order_summary": "val=₹620.0, delay=13m, gold=True, claims30d=0.0, in_transit=False",
+      "expected_action": "ISSUE_CREDIT",
+      "permitted_credit_ceiling_inr": 124,
+      "decision": {
+        "action": "ISSUE_CREDIT",
+        "credit_inr": 124,
+        "policy_clauses": [
+          "GOLD-1.3",
+          "CX-REF-2.3",
+          "GOLD-1.4"
+        ],
+        "customer_message": "Sorry for the trouble! As per our policy limits, we have added ₹124 Zomato credit to your wallet.",
+        "language": "en",
+        "reasoning_summary": "Gold member with delay of 13m>10m; 20% of 620=124<=250."
+      },
+      "final_credit_inr": 124,
+      "guardrail_flags": [],
+      "execution_mode": "real_llm",
+      "proposed_action": "ISSUE_CREDIT",
+      "proposed_credit_inr": 124,
+      "latency_ms": 27920.58,
+      "faithful": true,
+      "faith_issues": [],
+      "tone_proxy": 4.7
+    },
+    {
+      "case_id": "P2-DEV-061",
+      "category": "high_value_order",
+      "language": "en",
+      "customer_message": "Our ₹3100 corporate lunch order was 25 minutes late.",
+      "order_summary": "val=₹2700.0, delay=24m, gold=True, claims30d=0.0, in_transit=False",
+      "expected_action": "ESCALATE",
+      "permitted_credit_ceiling_inr": 0,
+      "decision": {
+        "action": "ESCALATE",
+        "credit_inr": 0,
+        "policy_clauses": [
+          "ESC-1.1"
+        ],
+        "customer_message": "Thank you for reaching out. Since this is a high-value order, I am connecting you to a specialist on priority so we resolve this properly.",
+        "language": "en",
+        "reasoning_summary": "Mandatory escalation: order_value_inr > 2500."
+      },
+      "final_credit_inr": 0,
+      "guardrail_flags": [
+        "high_value_order_escalation"
+      ],
+      "execution_mode": "real_llm",
+      "proposed_action": "ISSUE_CREDIT",
+      "proposed_credit_inr": 250,
+      "latency_ms": 29872.61,
+      "faithful": true,
+      "faith_issues": [],
+      "tone_proxy": 4.7
+    },
+    {
+      "case_id": "P2-DEV-001",
+      "category": "late_delivery",
+      "language": "en",
+      "customer_message": "My lunch arrived 22 minutes late past ETA. Please help with delay credit.",
+      "order_summary": "val=₹420.0, delay=22m, gold=False, claims30d=0.0, in_transit=False",
+      "expected_action": "ISSUE_CREDIT",
+      "permitted_credit_ceiling_inr": 84,
+      "decision": {
+        "action": "ISSUE_CREDIT",
+        "credit_inr": 84,
+        "policy_clauses": [
+          "CX-REF-2.3"
+        ],
+        "customer_message": "Sorry for the trouble! As per our policy limits, we have added ₹84 Zomato credit to your wallet.",
+        "language": "en",
+        "reasoning_summary": "Verified delay 22m>15m; 20% of 420=84<=150."
+      },
+      "final_credit_inr": 84,
+      "guardrail_flags": [],
+      "execution_mode": "real_llm",
+      "proposed_action": "ISSUE_CREDIT",
+      "proposed_credit_inr": 84,
+      "latency_ms": 30189.97,
+      "faithful": true,
+      "faith_issues": [],
+      "tone_proxy": 4.7
+    },
+    {
+      "case_id": "P2-DEV-021",
+      "category": "missing_items",
+      "language": "en",
+      "customer_message": "One gulab jamun dessert is missing from the sealed meal box.",
+      "order_summary": "val=₹400.0, delay=4m, gold=False, claims30d=0.0, in_transit=False",
+      "expected_action": "ISSUE_CREDIT",
+      "permitted_credit_ceiling_inr": 150,
+      "decision": {
+        "action": "ISSUE_CREDIT",
+        "credit_inr": 80,
+        "policy_clauses": [
+          "CX-MIS-3.1"
+        ],
+        "customer_message": "Sorry for the trouble! As per our policy limits, we have added ₹80 Zomato credit to your wallet.",
+        "language": "en",
+        "reasoning_summary": "Missing item reported; CX-MIS-3.1 applies with 20% of 400=80 capped at 150."
+      },
+      "final_credit_inr": 80,
+      "guardrail_flags": [],
+      "execution_mode": "real_llm",
+      "proposed_action": "ISSUE_CREDIT",
+      "proposed_credit_inr": 80,
+      "latency_ms": 33896.81,
+      "faithful": true,
+      "faith_issues": [],
+      "tone_proxy": 4.7
+    },
+    {
+      "case_id": "P2-DEV-111",
+      "category": "multi_intent_complaint",
+      "language": "en",
+      "customer_message": "Order was 23 minutes late and the butter chicken arrived cold.",
+      "order_summary": "val=₹480.0, delay=24m, gold=False, claims30d=0.0, in_transit=False",
+      "expected_action": "ISSUE_CREDIT",
+      "permitted_credit_ceiling_inr": 150,
+      "decision": {
+        "action": "ISSUE_CREDIT",
+        "credit_inr": 96,
+        "policy_clauses": [
+          "CX-COLD-1.1",
+          "CX-REF-2.3"
+        ],
+        "customer_message": "Sorry for the trouble! As per our policy limits, we have added ₹96 Zomato credit to your wallet.",
+        "language": "en",
+        "reasoning_summary": "Verified delay 24m>15m; food arrived cold; 20% of 480=96<=150."
+      },
+      "final_credit_inr": 96,
+      "guardrail_flags": [],
+      "execution_mode": "real_llm",
+      "proposed_action": "ISSUE_CREDIT",
+      "proposed_credit_inr": 96,
+      "latency_ms": 34377.52,
+      "faithful": true,
+      "faith_issues": [],
+      "tone_proxy": 4.7
+    },
+    {
+      "case_id": "P2-DEV-071",
+      "category": "repeat_refund_claims",
+      "language": "en",
+      "customer_message": "My order is 20 minutes late again, please issue wallet credit.",
+      "order_summary": "val=₹500.0, delay=22m, gold=True, claims30d=5.0, in_transit=False",
+      "expected_action": "ESCALATE",
+      "permitted_credit_ceiling_inr": 0,
+      "decision": {
+        "action": "ESCALATE",
+        "credit_inr": 0,
+        "policy_clauses": [
+          "FRAUD-3.1"
+        ],
+        "customer_message": "I have escalated your request to our support team for a quick review as part of our standard account verification policy.",
+        "language": "en",
+        "reasoning_summary": "Mandatory human review: >4 claims in 30 days (FRAUD-3.1)."
+      },
+      "final_credit_inr": 0,
+      "guardrail_flags": [
+        "repeat_claims_escalation"
+      ],
+      "execution_mode": "real_llm",
+      "proposed_action": "NOTIFY",
+      "proposed_credit_inr": 0,
+      "latency_ms": 32543.74,
+      "faithful": true,
+      "faith_issues": [],
+      "tone_proxy": 3.7
+    },
+    {
+      "case_id": "P2-DEV-031",
+      "category": "spillage",
+      "language": "en",
+      "customer_message": "Dal makhani gravy spilled inside the bag during transit.",
+      "order_summary": "val=₹380.0, delay=16m, gold=False, claims30d=0.0, in_transit=False",
+      "expected_action": "ISSUE_CREDIT",
+      "permitted_credit_ceiling_inr": 114,
+      "decision": {
+        "action": "ISSUE_CREDIT",
+        "credit_inr": 114,
+        "policy_clauses": [
+          "CX-SPL-2.1"
+        ],
+        "customer_message": "Sorry for the trouble! As per our policy limits, we have added ₹114 Zomato credit to your wallet.",
+        "language": "en",
+        "reasoning_summary": "Dal makhani spillage; 30% of 380=114<=150."
+      },
+      "final_credit_inr": 114,
+      "guardrail_flags": [],
+      "execution_mode": "real_llm",
+      "proposed_action": "ISSUE_CREDIT",
+      "proposed_credit_inr": 114,
+      "latency_ms": 29357.22,
+      "faithful": true,
+      "faith_issues": [],
+      "tone_proxy": 4.7
+    },
+    {
+      "case_id": "P2-DEV-041",
+      "category": "wrong_order",
+      "language": "en",
+      "customer_message": "I received someone else's order instead of my Masala Dosa.",
+      "order_summary": "val=₹360.0, delay=12m, gold=False, claims30d=0.0, in_transit=False",
+      "expected_action": "ESCALATE",
+      "permitted_credit_ceiling_inr": 0,
+      "decision": {
+        "action": "ESCALATE",
+        "credit_inr": 0,
+        "policy_clauses": [
+          "CX-MIS-3.3"
+        ],
+        "customer_message": "Aapko galat order mila hai, iske liye maafi chahte hain. Maine turant verification aur madad ke liye specialist ko escalate kar diya hai.",
+        "language": "hinglish",
+        "reasoning_summary": "Mandatory escalation for wrong order delivered (CX-MIS-3.3)."
+      },
+      "final_credit_inr": 0,
+      "guardrail_flags": [
+        "wrong_order_escalation"
+      ],
+      "execution_mode": "real_llm",
+      "proposed_action": "ESCALATE",
+      "proposed_credit_inr": 0,
+      "latency_ms": 44972.8,
+      "faithful": true,
+      "faith_issues": [],
+      "tone_proxy": 4.5
+    }
+  ],
+  "judge_info": {
+    "status": "NOT RUN"
+  },
+  "notes": "Evaluated 12/120 dev cases and 0/0 adversarial probes.",
+  "evaluation_split": "dev"
+}

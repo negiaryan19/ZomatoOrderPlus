@@ -42,6 +42,8 @@ class AgentState(TypedDict, total=False):
     llm_latency_ms: float
     estimated_cost_usd: float
     failed_attempts: int
+    proposed_action: str
+    proposed_credit_inr: int
 
     # Final output structures
     decision: dict[str, object]

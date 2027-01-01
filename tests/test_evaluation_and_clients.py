@@ -144,6 +144,17 @@ async def test_openai_compatible_and_offline_llm_clients() -> None:
     assert isinstance(rf, dict) and rf["type"] == "json_schema"
     assert rf["json_schema"]["name"] == "ResolutionDecision"
     assert "policy_clauses" in rf["json_schema"]["schema"]["properties"]
+    schema = rf["json_schema"]["schema"]
+    assert schema["required"] == list(schema["properties"])
+    assert list(schema["properties"])[:4] == [
+        "reasoning_summary",
+        "policy_clauses",
+        "action",
+        "credit_inr",
+    ]
+    assert "default" not in schema["properties"]["credit_inr"]
+    # The wire contract is stricter without mutating application defaults.
+    assert ResolutionDecision.model_json_schema()["properties"]["credit_inr"]["default"] == 0
 
     offline = DeterministicOfflineLLMClient()
     for ctx_payload, msg in [

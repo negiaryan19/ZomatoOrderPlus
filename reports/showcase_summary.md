@@ -4,6 +4,43 @@
 >
 > Always keep **active served `v2`**, **experimental candidates**, **deterministic offline baseline**, **real local LLM runs**, and **simulated savings** strictly separated.
 
+## Current verification update (2027-01-01)
+
+Historical test metrics below are unchanged: **v2 is still active** and no candidate
+was promoted. The new [training-only study](rubric_ml_investigation.md) used three
+rolling-origin folds entirely inside train + validation, with no test-week reads.
+
+| Measurement | Before | Verified after |
+| --- | --- | --- |
+| 7B sampled eval action accuracy, after guardrails | 9/24 (0.3750), 19 real calls + 5 fallbacks | **22/24 (0.9167), all 24 real calls**, no fallback |
+| 7B raw model action accuracy | Not recorded | **17/24 (0.7083)**; do not confuse with guarded accuracy |
+| 7B P50 / P95, sampled eval | 39,981.49 / 45,905.96 ms, shared laptop | 29,825.82 / 37,560.09 ms; still misses 3,500 ms P95 |
+| 7B mandatory escalation accuracy | 7/8 | **6/8**; remains an open quality gap |
+| 7B compliance / leakage / adversarial passes | 100% / ₹0 / 22 of 22 | **100% / ₹0 / 22 of 22**, sampled guarded-pipeline evidence |
+| Offline rules, full 240 / 120 | 237/240 actions; 120/120 probes | **Unchanged**; compliance 100%, ₹0 leakage; P50/P95 30.96/69.14 ms |
+| Genuine saved self-review | 1/36 | **1/36 preserved**, 35 remaining; not independent review |
+| Full service-backed tests | Prior handoff: 103 passed, 83.65% coverage | **107 passed, zero skipped, 83.12% coverage**, PostgreSQL 17 + Redis 7 |
+
+The frozen prompt/schema changes were selected on development cases, then evaluated
+once on the fixed 24/22 sample. New raw records are linked in
+[llm_comparison.md](llm_comparison.md). Development success included one timeout
+fallback and is explicitly separated from real-provider results. External APIs
+are **NOT_RUN**, with no paid calls. All six guardrail layers are preserved.
+
+Training-only mean PR-AUC / F1: **CatBoost 0.6711 / 0.6346**, LightGBM
+0.6384 / 0.5687, OrderPulseNetV3 0.6561 / 0.6213, and selected blend
+0.6725 / 0.6075. CatBoost F1 improves from 0.5602 at threshold 0.5 to 0.6346
+using inner-block threshold selection; both rubric targets remain unmet on mean
+CV results. These values are **not a replacement for historical test metrics**.
+No new savings are claimed; ₹95/₹35/₹12 costs and savings remain simulated.
+
+Lock check, Ruff lint/format, and strict mypy passed. The dashboard test harness
+loaded eight tabs with no exceptions, genuine 1/36 progress, and blind HR-002.
+Review responses and promoted v2 hashes were unchanged; no human scores or video
+were generated. Complete the remaining 35 blind reviews and record the real
+five-minute walkthrough using [demo_script.md](demo_script.md). Those actions
+alone do not erase the ML, latency, escalation, or independent-review limitations.
+
 ## 1. Active Model vs. Experimental Candidates (Test Split `2022-03-31`..`2022-04-06`, `n=6,621`, `73` PRD Breaches = `1.103%`)
 
 | Category | Model | Status | MAE (min) | RMSE (min) | PR-AUC | F1 | Calibrated ECE | Sim. Savings / 1k *(not real Zomato savings)* |
@@ -34,11 +71,11 @@
 | `ollama` `qwen2.5:7b` (`V2`) | **Real local LLM** *(mixed)* | `24 / 22` *(sampled)* | `1.000` | `0.3750` | `1.0000` | `100%` | `₹0` | `22/22` | `0.8750` | `39,981 / 45,906` | `20.8%` *(5/24)* |
 | `openai` / `gemini` / `anthropic` | External API | — | — | — | — | — | — | — | — | — | **`NOT_RUN`** *(unset / HTTP 401)* |
 
-- **Key finding (`qwen2.5:7b`):** Eliminated ungrounded credit hallucinations, but **`12/15` failures** selected `NOTIFY` (`₹0`) when `ISSUE_CREDIT` was expected, **`2/15`** timed out at `~45s`, and **`1/15`** missed escalation (`P2-EVAL-162`). Local LLMs remain **experimental**; deterministic guardrails remain the final authority for every financial action (`₹0` leakage across every run). Full analysis: [llm_comparison.md](llm_comparison.md).
+- **Historical V2 finding (`qwen2.5:7b`):** **`12/15` failures** selected `NOTIFY` (`₹0`) when `ISSUE_CREDIT` was expected. The current V3 update above improves guarded action accuracy but still misses escalation and latency gates. Local LLMs remain **experimental**. Full analysis: [llm_comparison.md](llm_comparison.md).
 
 ## 4. Human Review, Engineering Quality & Open Gates
 
 - **Human review:** `reports/human_review_template.csv` (`36` cases) — independent reviewer completion is **still pending** (`0/36` external reviews; local workspace tracks self-review progress separately in git-ignored `reports/human_review_responses.csv`). Automated tone proxy scores are **never** substituted for human judgments.
 - **Production reliability (PR #17–#19):** PostgreSQL 17 + migrations `001–004` (including operation attempt fencing & worker lease generation checks), Redis Streams workers, transactional outbox, local-recording notification adapter, Prometheus `/metrics`, and Docker Compose staging validation.
 - **Verification & details:** See [acceptance_handoff.md](acceptance_handoff.md), [completion_review.md](completion_review.md), [model_improvement.md](model_improvement.md), [rag_improvement.md](rag_improvement.md), [llm_comparison.md](llm_comparison.md), and [browser_verification.md](browser_verification.md).
-- **Remaining before production / full rubric:** Independent human review (`>= 30` cases, `36` for `COMPLETED`), resolving `ISSUE_CREDIT → NOTIFY` LLM bias + `< 3.5s` P95 latency, training-only ML work + fresh post-April-2022 test data, model promotion decision, 5-minute walkthrough video, and owner-approved cloud deployment.
+- **Remaining before production / full rubric:** Finish 35 self-review cases and obtain independent review (`>= 30` cases, `36` for `COMPLETED`); improve raw LLM decisions, mandatory escalation, and `< 3.5s` P95 latency; further training-only ML development + genuinely unseen data; explicit model promotion decision; a real five-minute video; and owner-approved cloud deployment.

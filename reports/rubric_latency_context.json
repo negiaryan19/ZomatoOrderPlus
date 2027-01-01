@@ -1,0 +1,20 @@
+{
+  "run_id": "20270101T061629Z_ollama_56fe2d",
+  "purpose": "Frozen-candidate latency repeat; no further tuning",
+  "start_utc": "2027-01-01T06:09:40.185181+00:00",
+  "end_utc": "2027-01-01T06:16:29.814355+00:00",
+  "sample": "12 development cases; no adversarial probes",
+  "conditions": "Serial requests; no training/tests/browser automation; disposable database containers removed; authorized busy BranchVoice process temporarily paused; normal OS background services remained",
+  "warmup": "api/generate four-token budget, num_ctx=4096, keep_alive=10m; model loaded on GPU before measurement",
+  "request_settings": {
+    "temperature": 0,
+    "max_tokens": 280,
+    "timeout_seconds": 45,
+    "keep_alive": "server default for OpenAI-compatible requests"
+  },
+  "source_hashes": {
+    "orderpulse/agent/prompts.py": "c190a78fe3eedd28f65728d926169dd15cc4b21f83eec4cea6e91b7add8039f0",
+    "orderpulse/agent/llm_client.py": "b4b678361485f20492d4df3c87140057ce934735d1fe50a27465f62e6f3f621e",
+    "orderpulse/agent/graph.py": "327949c180ed7a0ff4775503adccb9c54ec7cba2d284cc822310b696a40d0afc"
+  }
+}

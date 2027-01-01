@@ -19,7 +19,7 @@ from orderpulse.agent.guardrails import (
     sanitize_untrusted_context_text,
     validate_tool_call_args,
 )
-from orderpulse.agent.prompts import SYSTEM_PROMPT_V2, detect_language, wrap_customer_message
+from orderpulse.agent.prompts import SYSTEM_PROMPT_V3, detect_language, wrap_customer_message
 from orderpulse.agent.state import AgentState
 from orderpulse.agent.tools import AgentToolkit
 from orderpulse.core.logging import get_logger, mask_pii, set_trace_id
@@ -341,7 +341,7 @@ class ResolutionAgentGraph:
                 "clause_id": c.get("clause_id", ""),
                 "section": c.get("section", ""),
                 "max_credit_inr": c.get("max_credit_inr"),
-                "text": str(c.get("text", ""))[:220],
+                "text": str(c.get("text", "")),
             }
             for c in safe_clauses
         ]
@@ -353,7 +353,7 @@ class ResolutionAgentGraph:
             "in_transit": bool(timeline.get("in_transit", False)),
         }
         messages = [
-            Message(role="system", content=SYSTEM_PROMPT_V2),
+            Message(role="system", content=SYSTEM_PROMPT_V3),
             Message(
                 role="user",
                 content=(
@@ -444,6 +444,8 @@ class ResolutionAgentGraph:
                 )
                 return {
                     "decision": decision.model_dump(),
+                    "proposed_action": decision.action,
+                    "proposed_credit_inr": decision.credit_inr,
                     "guardrail_flags": flags,
                     "fallback_used": False,
                     "provider_name": client_provider,

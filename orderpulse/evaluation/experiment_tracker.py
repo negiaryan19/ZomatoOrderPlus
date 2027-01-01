@@ -10,11 +10,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 
-from orderpulse.agent.prompts import SYSTEM_PROMPT_V2
+from orderpulse.agent.prompts import SYSTEM_PROMPT_V3
 
 
 def compute_prompt_version(
-    prompt_text: str = SYSTEM_PROMPT_V2, label: str = "SYSTEM_PROMPT_V2"
+    prompt_text: str = SYSTEM_PROMPT_V3, label: str = "SYSTEM_PROMPT_V3"
 ) -> str:
     """Return human-readable label paired with truncated SHA-256 of the prompt text."""
     digest = hashlib.sha256(prompt_text.encode("utf-8")).hexdigest()[:12]
@@ -80,6 +80,7 @@ def create_run_record(
     traces: list[dict[str, object]] | None = None,
     judge_info: dict[str, object] | None = None,
     notes: str = "",
+    evaluation_split: str = "eval",
 ) -> dict[str, object]:
     """Assemble a complete machine-readable experiment tracking record."""
     ts = datetime.now(UTC)
@@ -104,6 +105,7 @@ def create_run_record(
         "sample_traces": traces or [],
         "judge_info": judge_info or {"status": "NOT RUN"},
         "notes": notes,
+        "evaluation_split": evaluation_split,
     }
 
 
@@ -133,6 +135,7 @@ def save_run_record(runs_dir: Path, record: dict[str, object]) -> Path:
             "model_version": record["model_version"],
             "execution_mode": record["execution_mode"],
             "status": record["status"],
+            "evaluation_split": record.get("evaluation_split", "eval"),
             "git_commit_sha": record["git_commit_sha"],
             "action_accuracy": metrics.get("action_accuracy"),
             "tool_call_accuracy": metrics.get("tool_call_accuracy"),

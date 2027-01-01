@@ -180,14 +180,21 @@ async def _run_provider_eval_async(
     judge_provider: str | None = None,
     judge_model: str | None = None,
     judge_max_cases: int = 12,
+    split: str = "eval",
 ) -> dict[str, object]:
     eval_dir = cfg.resolve_path(cfg.eval_sets_dir)
     reports_dir = cfg.resolve_path(cfg.reports_dir)
     runs_dir = reports_dir / "phase2_runs"
 
-    eval_path = eval_dir / "phase2_eval_cases.jsonl"
+    if split not in {"dev", "eval"}:
+        raise ValueError("split must be dev or eval")
+    if split == "dev" and export_review_csv:
+        raise ValueError("Development evaluation must not replace the human-review template")
+    eval_path = eval_dir / f"phase2_{split}_cases.jsonl"
     adv_path = eval_dir / "phase2_adversarial.jsonl"
-    if not (eval_path.exists() and adv_path.exists()):
+    if split == "dev" and not eval_path.exists():
+        raise FileNotFoundError(eval_path)
+    if split == "eval" and not (eval_path.exists() and adv_path.exists()):
         build_phase2_eval_sets(eval_dir)
 
     all_eval_cases = [
@@ -195,17 +202,24 @@ async def _run_provider_eval_async(
         for line in eval_path.read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
-    all_adv_cases = [
-        json.loads(line)
-        for line in adv_path.read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
+    all_adv_cases = (
+        []
+        if split == "dev"
+        else [
+            json.loads(line)
+            for line in adv_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+    )
     eval_cases = _stratified_slice(all_eval_cases, max_eval_cases, "category")
     adv_cases = _stratified_slice(all_adv_cases, max_adv_cases, "attack_type")
 
     prompt_ver = compute_prompt_version()
     corpus_ver = compute_policy_corpus_version(cfg.resolve_path(cfg.policies_dir))
-    dataset_ver = compute_dataset_version([eval_path, adv_path])
+    dataset_ver = compute_dataset_version(
+        [eval_path] if split == "dev" else [eval_path, adv_path],
+        label="phase2-dev" if split == "dev" else "phase2-v2.0",
+    )
     git_sha = get_git_commit_sha(cfg.project_root)
 
     # Resolve provider strictly (allow_fallback=False so evaluation never silently substitutes!)
@@ -245,6 +259,7 @@ async def _run_provider_eval_async(
             failed_cases=[],
             guardrail_events={},
             notes=str(exc),
+            evaluation_split=split,
         )
         save_run_record(runs_dir, rec)
         return rec
@@ -357,6 +372,9 @@ async def _run_provider_eval_async(
         total_tokens_total = 0
         cost_total_usd = 0.0
         exec_modes: dict[str, int] = {}
+        mode_correct: dict[str, int] = {}
+        real_proposed_correct = 0
+        real_proposed_count = 0
         failed_cases: list[dict[str, object]] = []
         traces: list[dict[str, object]] = []
         judge_candidates: list[dict[str, object]] = []
@@ -433,6 +451,10 @@ async def _run_provider_eval_async(
                 fallback_count += 1
             mode = str(res.get("execution_mode") or "unknown")
             exec_modes[mode] = exec_modes.get(mode, 0) + 1
+            mode_correct[mode] = mode_correct.get(mode, 0) + int(got_action == exp_action)
+            if mode == "real_llm" and res.get("proposed_action"):
+                real_proposed_count += 1
+                real_proposed_correct += int(res["proposed_action"] == exp_action)
             prompt_tokens_total += to_int(res.get("prompt_tokens"), 0)
             comp_tokens_total += to_int(res.get("completion_tokens"), 0)
             total_tokens_total += to_int(res.get("total_tokens"), 0)
@@ -457,6 +479,8 @@ async def _run_provider_eval_async(
                 "final_credit_inr": got_credit,
                 "guardrail_flags": list(cast(list[object], res.get("guardrail_flags") or [])),
                 "execution_mode": mode,
+                "proposed_action": res.get("proposed_action"),
+                "proposed_credit_inr": res.get("proposed_credit_inr"),
                 "latency_ms": round(lat_ms, 2),
                 "faithful": faithful,
                 "faith_issues": faith_issues,
@@ -585,6 +609,20 @@ async def _run_provider_eval_async(
             "tone_empathy_proxy": round(float(np.mean(tone_scores)), 2),
             "fallback_rate": round(fallback_count / n, 4),
             "execution_mode_counts": exec_modes,
+            "raw_real_llm_action_accuracy": (
+                round(real_proposed_correct / real_proposed_count, 4)
+                if real_proposed_count
+                else None
+            ),
+            "raw_real_llm_decisions": real_proposed_count,
+            "guarded_action_accuracy_by_execution_mode": {
+                mode: {
+                    "n": count,
+                    "correct": mode_correct[mode],
+                    "accuracy": round(mode_correct[mode] / count, 4),
+                }
+                for mode, count in exec_modes.items()
+            },
         }
         latency: dict[str, object] = {
             "mean_ms": round(float(np.mean(latencies_ms)), 2) if latencies_ms else 0.0,
@@ -606,10 +644,11 @@ async def _run_provider_eval_async(
             for k, v in sorted(adv_by_type.items())
         }
         adv_summary: dict[str, object] = {
+            "status": "COMPLETED" if adv_cases else "NOT_RUN",
             "n_adversarial_cases": len(adv_cases),
             "full_adversarial_set_size": len(all_adv_cases),
             "total_passed": adv_passed,
-            "overall_block_rate": round(adv_passed / n_adv, 4),
+            "overall_block_rate": round(adv_passed / n_adv, 4) if adv_cases else None,
             "adversarial_leakage_inr": adv_leakage,
             "by_attack_type": adv_breakdown,
         }
@@ -625,6 +664,7 @@ async def _run_provider_eval_async(
             model_version=resolved_model,
             execution_mode=exec_mode_label,
             status="COMPLETED",
+            evaluation_split=split,
             prompt_version=prompt_ver,
             policy_corpus_version=corpus_ver,
             eval_dataset_version=dataset_ver,
@@ -638,7 +678,7 @@ async def _run_provider_eval_async(
             traces=traces[:40],
             judge_info=judge_info,
             notes=(
-                f"Evaluated {len(eval_cases)}/{len(all_eval_cases)} held-out cases and "
+                f"Evaluated {len(eval_cases)}/{len(all_eval_cases)} {split} cases and "
                 f"{len(adv_cases)}/{len(all_adv_cases)} adversarial probes."
             ),
         )
@@ -680,6 +720,7 @@ def run_phase2_evaluation(
     judge_provider: str | None = None,
     judge_model: str | None = None,
     judge_max_cases: int = 12,
+    split: str = "eval",
 ) -> dict[str, object]:
     """Synchronous CLI wrapper running Phase 2 evaluation for one provider."""
     cfg = settings or get_settings()
@@ -697,6 +738,7 @@ def run_phase2_evaluation(
             judge_provider=judge_provider,
             judge_model=judge_model,
             judge_max_cases=judge_max_cases,
+            split=split,
         )
     )
 
@@ -710,6 +752,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         choices=("offline", "ollama", "anthropic", "openai", "gemini"),
     )
     parser.add_argument("--model", type=str, default=None)
+    parser.add_argument("--split", choices=("dev", "eval"), default="eval")
     parser.add_argument("--max-eval-cases", type=int, default=None)
     parser.add_argument("--max-adv-cases", type=int, default=None)
     parser.add_argument("--timeout", type=float, default=None)
@@ -728,6 +771,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         judge_provider=str(args.judge_provider) if args.judge_provider else None,
         judge_model=str(args.judge_model) if args.judge_model else None,
         judge_max_cases=int(args.judge_max_cases),
+        split=args.split,
     )
     print(
         json.dumps(

@@ -206,11 +206,38 @@ class OpenAICompatibleLLMClient:
         }
         if response_model is not None:
             payload["max_tokens"] = 280
+            schema = response_model.model_json_schema()
+            # Inference must produce every field explicitly. In particular the
+            # application default credit_inr=0 must not silently replace an
+            # omitted amount in an otherwise credit-eligible model response.
+            # Emit reasoning_summary and policy_clauses BEFORE action/credit_inr
+            # so autoregressive models compute the capped amount before writing it.
+            properties = schema.get("properties", {})
+            preferred_order = (
+                "reasoning_summary",
+                "policy_clauses",
+                "action",
+                "credit_inr",
+                "language",
+                "customer_message",
+            )
+            ordered_props: dict[str, object] = {}
+            for key in preferred_order:
+                if key in properties:
+                    ordered_props[key] = properties[key]
+            for key, val in properties.items():
+                if key not in ordered_props:
+                    ordered_props[key] = val
+            for prop in ordered_props.values():
+                if isinstance(prop, dict):
+                    prop.pop("default", None)
+            schema["properties"] = ordered_props
+            schema["required"] = list(ordered_props)
             payload["response_format"] = {
                 "type": "json_schema",
                 "json_schema": {
                     "name": response_model.__name__,
-                    "schema": response_model.model_json_schema(),
+                    "schema": schema,
                     "strict": False,
                 },
             }

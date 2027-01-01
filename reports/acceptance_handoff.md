@@ -4,6 +4,33 @@ This is a working portfolio project with verified software behavior, **not a
 production acceptance certificate**. Older completion reports describe earlier
 snapshots. No independent human scores or new production data were generated here.
 
+## Rubric-gap follow-up (2027-01-01)
+
+See [showcase_summary.md](showcase_summary.md) for the current before/after table
+and [rubric_ml_investigation.md](rubric_ml_investigation.md) for train-only CV.
+This follow-up starts at `fce2ded` on `feat/close-rubric-gaps`. It keeps the
+promoted v2, human-review responses, and template case contents unchanged.
+
+- Frozen V3 7B sampled evaluation: 22/24 guarded actions, **17/24 raw model
+  actions**, 0 fallback, 22/22 adversarial probes, ₹0 leakage, 100% compliance.
+  Escalation is only 6/8 and P95 is 37.56 seconds: **not production accepted**.
+- Full deterministic evaluation: 237/240 actions and 120/120 adversarial passes.
+- Full tests with temporary PostgreSQL 17 and Redis 7: **107 passed, zero skips,
+  83.12% coverage**. Lock check, Ruff lint/format and strict mypy passed.
+- Streamlit test harness: eight tabs, no exceptions, genuine **1/36** responses
+  loaded, first open case HR-002 blind. No save interaction was performed on the
+  real files. The agreement helper now reads context-validated saved responses;
+  mismatches remain visible errors instead of inherited scores.
+- The current genuine review is a **self-review**, not independent acceptance.
+  Complete the other 35 cases without seeing reference answers, export the CSV,
+  then run `python -m orderpulse.evaluation.human_review --csv
+  reports/human_review_template.csv --responses reports/human_review_responses.csv`.
+- Record your own five-minute video following [demo_script.md](demo_script.md).
+  No video was recorded or fabricated by this work. Review and merge the new PR
+  only after its GitHub checks pass; it is deliberately left open.
+
+The following sections retain the prior PR #19 verification as historical evidence.
+
 ## Fix in this change
 
 Saved human scores previously matched only reusable IDs such as `HR-001`. A new

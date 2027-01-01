@@ -113,7 +113,9 @@ def load_phase2_eval_state(reports_dir: Path) -> dict[str, object]:
     from orderpulse.evaluation.human_review import compute_human_auto_agreement
 
     runs_dir = reports_dir / "phase2_runs"
-    index_rows = load_phase2_runs(runs_dir)
+    index_rows = [
+        row for row in load_phase2_runs(runs_dir) if row.get("evaluation_split", "eval") == "eval"
+    ]
     latest_details: list[dict[str, object]] = []
     for row in index_rows[:10]:
         fname = str(row.get("file") or "")
@@ -123,7 +125,12 @@ def load_phase2_eval_state(reports_dir: Path) -> dict[str, object]:
                 cast(dict[str, object], json.loads(run_path.read_text(encoding="utf-8")))
             )
     hr_csv = reports_dir / "human_review_template.csv"
-    hr_summary = compute_human_auto_agreement(hr_csv)
+    try:
+        hr_summary = compute_human_auto_agreement(
+            hr_csv, responses_csv=reports_dir / "human_review_responses.csv"
+        )
+    except ValueError as exc:
+        hr_summary = {"status": "INVALID_REVIEW_DATA", "note": str(exc)}
     return {
         "index": index_rows,
         "details": latest_details,
